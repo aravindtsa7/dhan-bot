@@ -13,7 +13,7 @@ from quant_backtester import (Config, RESEARCH_STRATEGIES, STRATEGIES, BOOK_STRA
 from quant_lake import QuantDataLake, IST
 from step2_build_data_lake import writer_lock
 
-PAGES = ['Overview', 'Data Lake', 'Data Quality', 'Backtests', 'Reports', 'Live Paper Trading']
+PAGES = ['Overview', 'Data Lake', 'Data Quality', 'Backtests', 'Reports', 'Live Paper Trading', 'CE-PE Basket']
 INSTRUMENT_LABELS = {'NIFTY 50': 'NIFTY', 'SENSEX': 'SENSEX', 'BANKNIFTY': 'BANKNIFTY',
                      'CRUDEOIL': 'CRUDEOIL', 'NATURALGAS': 'NATURALGAS', 'GOLDM': 'GOLDM'}
 STRATEGY_LABELS = {

@@ -107,7 +107,7 @@ def _json(path, value):
 
 
 def _base(root, namespace):
-    if namespace not in ('lake', 'paper', 'manual_options'):
+    if namespace not in ('lake', 'paper', 'manual_options', 'ce_pe_baskets'):
         raise ValueError('Unknown publication namespace')
     return Path(root)/'.publication'/namespace
 

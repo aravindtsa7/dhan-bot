@@ -11,6 +11,8 @@ import streamlit as st
 from quant_backtester import OUT, run_backtest, REMOVED_STRATEGIES
 from quant_lake import ROOT, IST, QuantDataLake
 from quant_paper_ui import render_live_paper_room, render_manual_option_ticket
+from quant_ce_pe_basket import FILE as BASKET_LEDGER, start_basket_monitor
+from quant_ce_pe_basket_ui import render_ce_pe_basket_page
 from quant_data_ui import render_data_lake, render_data_quality, checked_label
 from quant_data_quality import read_document, fingerprint, file_fingerprint
 from quant_terminal import (PAGES, INSTRUMENT_LABELS, STRATEGY_LABELS, STRATEGY_NOTES,
@@ -26,6 +28,9 @@ from quant_deployment import render_strategy_deployment
 
 st.set_page_config(page_title='Indian Market Research Lake', page_icon='📊', layout='wide', initial_sidebar_state='expanded')
 st.markdown('<style>'+Path(__file__).with_name('quant_terminal.css').read_text(encoding='utf-8')+'</style>', unsafe_allow_html=True)
+basket_root = ROOT / 'paper_trades'
+if (basket_root / BASKET_LEDGER).is_file():
+    start_basket_monitor(basket_root)
 
 
 @st.cache_data(ttl=120, show_spinner=False)
@@ -466,7 +471,8 @@ if st.session_state.pop('reset_run_picker', False):
 with st.sidebar:
     html('<div class="brand"><div class="brand-icon">▥</div><div>INDIAN MARKET<br>RESEARCH LAKE</div></div>')
     html('<div class="nav-label">WORKSPACE</div>')
-    icons = {'Overview': '◫', 'Data Lake': '▤', 'Data Quality': '◇', 'Backtests': '▥', 'Reports': '▧', 'Live Paper Trading': '◉'}
+    icons = {'Overview': '◫', 'Data Lake': '▤', 'Data Quality': '◇', 'Backtests': '▥', 'Reports': '▧',
+             'Live Paper Trading': '◉', 'CE-PE Basket': '◈'}
     st.radio('Navigation', PAGES, key='page', format_func=lambda v: f'{icons[v]}   {v}', label_visibility='collapsed')
     html('<div class="sidebar-footer"><span class="positive dot">LOCAL WORKSPACE</span><p>Historical research<br>Asia/Kolkata · IST</p></div>')
 
@@ -483,7 +489,8 @@ titles = {'Overview': ('Workspace Overview', 'Indian markets • Research at a g
           'Data Quality': ('Data Quality — Audit Inspector', 'Audit evidence · Quarantine & repair provenance'),
           'Backtests': ('Research & Backtest', 'Indian index options • Historical simulation'),
           'Reports': ('Research Reports', 'Saved runs • Trade ledgers & equity'),
-          'Live Paper Trading': ('Live Paper Trading', 'Saved strategies • Virtual execution & monitoring')}
+          'Live Paper Trading': ('Live Paper Trading', 'Saved strategies • Virtual execution & monitoring'),
+          'CE-PE Basket': ('CE-PE Basket', 'Paired option entry • Combined profit and loss exits')}
 title, subtitle = titles[page]
 html(f'<div class="page-heading"><div class="eyebrow">01 / DARK TERMINAL</div><h1>{title}</h1><p>{subtitle}</p></div>')
 
@@ -553,5 +560,7 @@ elif page == 'Live Paper Trading':
     with st.container(border=True, key='paper'):
         paper_root = render_strategy_deployment(ROOT / 'paper_trades', saved_strategy_path(OUT))
         render_live_paper_room(paper_root)
+elif page == 'CE-PE Basket':
+    render_ce_pe_basket_page(ROOT)
 
 html('<div class="terminal-footer"><span>INDIAN MARKET RESEARCH LAKE</span><span>Historical simulation · Local workspace · IST</span></div>')

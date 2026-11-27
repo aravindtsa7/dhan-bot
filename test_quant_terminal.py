@@ -218,10 +218,11 @@ class TerminalUITests(unittest.TestCase):
         self.assertFalse(app.exception,[e.message for e in app.exception])
         self.assertFalse(app.error,[e.value for e in app.error])
 
-    def test_six_pages_empty_states_and_clean_strategy_choices(self):
+    def test_seven_pages_empty_states_and_clean_strategy_choices(self):
         app=self.app();self.clean(app)
         self.assertEqual(app.radio(key='page').value,'Backtests')
-        self.assertEqual(len(PAGES),6)
+        self.assertEqual(len(PAGES),7)
+        self.assertEqual(PAGES[-1], 'CE-PE Basket')
         self.assertNotIn('Strategy Builder',PAGES)
         self.assertEqual(app.selectbox(key='bt_strategy').options,list(STRATEGY_LABELS))
         self.assertIn('GOLDM',app.selectbox(key='bt_instrument').options)

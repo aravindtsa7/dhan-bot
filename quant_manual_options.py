@@ -136,7 +136,7 @@ def _credentials():
 
 def _request(method, path, client, token, payload=None):
     headers = {'access-token': token, 'client-id': client, 'Accept': 'application/json'}
-    transport = requests.post if method == 'POST' else requests.get
+    transport = {'POST': requests.post, 'GET': requests.get, 'DELETE': requests.delete}[method]
     kwargs = {'json': payload} if payload is not None else {}
     try:
         response = transport(API + path, headers=headers, timeout=(3, 5),
@@ -149,7 +149,26 @@ def _request(method, path, client, token, payload=None):
         return response.status_code, {'error': 'Non-JSON response'}
 
 
-def fetch_market_ltps(instruments):
+def _recent_trade(value, now):
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        traded = datetime.fromisoformat(value)
+    except ValueError:
+        for fmt in ('%d/%m/%Y %H:%M:%S', '%d-%m-%Y %H:%M:%S'):
+            try:
+                traded = datetime.strptime(value, fmt)
+                break
+            except ValueError:
+                continue
+        else:
+            return False
+    if traded.tzinfo is None:
+        traded = traded.replace(tzinfo=IST)
+    return -2 <= (now - traded).total_seconds() <= 30
+
+
+def fetch_market_ltps(instruments, *, fresh_only=False):
     """Return available quotes, keyed by (Dhan exchange segment, security ID string)."""
     global _last_quote
     payload = {}
@@ -164,7 +183,8 @@ def fetch_market_ltps(instruments):
         with _quote_lock:
             time.sleep(max(0, 1.05 - (time.monotonic() - _last_quote)))
             _last_quote = time.monotonic()
-            return _request('POST', '/marketfeed/ltp', client, access_token, batch)
+            path = '/marketfeed/quote' if fresh_only else '/marketfeed/ltp'
+            return _request('POST', path, client, access_token, batch)
 
     prices = {}
     for batch in _quote_batches(payload):
@@ -177,6 +197,7 @@ def fetch_market_ltps(instruments):
                 token = refreshed
                 code, body = request(token, batch)
         if code == 200 and isinstance(body, dict) and isinstance(body.get('data'), dict):
+            now = datetime.now(IST)
             for segment, ids in batch.items():
                 quotes = body['data'].get(segment)
                 if not isinstance(quotes, dict):
@@ -184,7 +205,7 @@ def fetch_market_ltps(instruments):
                 for sid in map(str, ids):
                     tick = quotes.get(sid)
                     price = _price(tick.get('last_price')) if isinstance(tick, dict) else None
-                    if price is not None:
+                    if price is not None and (not fresh_only or _recent_trade(tick.get('last_trade_time'), now)):
                         prices[segment, sid] = price
     return prices
 
@@ -331,15 +352,33 @@ def _filled_order(quantity, price):
                 filled_qty=quantity, fill_price=price)
 
 
-def _submit(root, positions, position, side, quantity, order_type, price, credentials):
-    client, token = credentials
-    order = dict(correlation_id='manual-' + uuid4().hex[:22], status='UNCONFIRMED',
+def new_live_order(prefix, quantity):
+    return dict(correlation_id=prefix + '-' + uuid4().hex[:22], status='UNCONFIRMED',
                  quantity=quantity, filled_qty=0)
-    payload = dict(dhanClientId=client, correlationId=order['correlation_id'],
+
+
+def live_order_payload(order, position, side, order_type, price, client):
+    return dict(dhanClientId=client, correlationId=order['correlation_id'],
                    transactionType=side, exchangeSegment=position['exchange_segment'],
                    productType=position['product'], orderType=order_type, validity='DAY',
-                   securityId=position['security_id'], quantity=quantity, price=price,
+                   securityId=position['security_id'], quantity=order['quantity'], price=price,
                    disclosedQuantity=0, triggerPrice=0, afterMarketOrder=False)
+
+
+def apply_live_submission(order, code, body):
+    _apply_response(order, code, body)
+    if code is not None and 400 <= code < 500 and code not in (408, 409, 429) and not order.get('id'):
+        order['status'] = 'REJECTED'
+
+
+def live_order_path(order):
+    return '/orders/' + (order.get('id') or 'external/' + order['correlation_id'])
+
+
+def _submit(root, positions, position, side, quantity, order_type, price, credentials):
+    client, token = credentials
+    order = new_live_order('manual', quantity)
+    payload = live_order_payload(order, position, side, order_type, price, client)
     if side == 'BUY':
         position['entry_order'] = order
     else:
@@ -347,9 +386,7 @@ def _submit(root, positions, position, side, quantity, order_type, price, creden
     _fill_status(position)
     _save(root, positions, [_event(position, side, order, method='POST', path='/orders', request=payload)])
     code, body = _request('POST', '/orders', client, token, payload)
-    _apply_response(order, code, body)
-    if code is not None and 400 <= code < 500 and code not in (408, 409, 429) and not order.get('id'):
-        order['status'] = 'REJECTED'
+    apply_live_submission(order, code, body)
     _fill_status(position)
     _save(root, positions, [_event(position, side, order, method='POST', path='/orders', code=code, response=body)])
     return dict(position)
@@ -487,7 +524,7 @@ def refresh_manual_orders(root=PAPER_ROOT):
             for side, order in orders:
                 if order['status'] in TERMINAL:
                     continue
-                path = '/orders/' + (order.get('id') or 'external/' + order['correlation_id'])
+                path = live_order_path(order)
                 code, body = _request('GET', path, client, token)
                 _apply_response(order, code, body)
                 _fill_status(position)

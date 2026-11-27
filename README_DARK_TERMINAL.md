@@ -4,8 +4,8 @@
 .venv\Scripts\python.exe -m streamlit run quant_ui.py --server.port 8501
 ```
 
-Open <http://127.0.0.1:8501>. The six pages are Overview, Data Lake,
-Data Quality, Backtests (default), Reports, and Live Paper Trading. Strategy
+Open <http://127.0.0.1:8501>. The seven pages are Overview, Data Lake,
+Data Quality, Backtests (default), Reports, Live Paper Trading, and CE-PE Basket. Strategy
 selection and tuning live directly on Backtests. The compact ticker shows the
 last stored index close/change, with its historical timestamp in the tooltip;
 DhanHQ / Parquet / IST pills identify the infrastructure, not a live quote feed.
@@ -115,6 +115,15 @@ fixed-strike option volume confirmation before entry. New strategies retain
 prior-session warm-up; protective exits respect the saved percentage/exit policy.
 The Stop button requests a clean virtual close on a fresh quote. Logs and account
 health appear on the page. No runner starts merely by selecting or saving.
+
+**CE-PE Basket** buys one CE and one PE contract and checks their combined P&L
+every second while the Streamlit process runs. The target, loss limit, and trailing
+lock can use a charge estimate. PAPER fills both legs from one quote batch.
+LIVE submits both orders concurrently and tracks each broker fill. A partially
+filled entry gets 15 seconds for its other leg before the monitor requests
+cancellation and unwinds the confirmed fills. The local ledger is
+`data_lake/paper_trades/ce_pe_baskets.json`.
+After a Streamlit restart, opening any terminal page resumes the monitor.
 
 ## Research references and offline verification
 
@@ -343,6 +352,6 @@ test also reads existing local paper artifacts without starting a trader.
 
 The regression suite covers threshold boundaries, pre-slippage filtering,
 option sides, percentage futures risk, all exit policies, allocation,
-configuration persistence, empty/error states, all six pages, and report
+configuration persistence, empty/error states, all seven pages, and report
 selection. The UI smoke check additionally executes bounded NIFTY and CRUDEOIL
 backtests against the local lake in a temporary output directory.
