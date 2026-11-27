@@ -1,12 +1,16 @@
-"""Streamlit builder and monitor for the CE + PE ticket."""
+"""Streamlit tabs for CE + PE execution and historical simulation."""
+from datetime import time, timedelta
+import math
 from pathlib import Path
 
+import duckdb
 import pandas as pd
 import streamlit as st
 
 import quant_ce_pe_basket as basket
 import quant_manual_options as manual
 from quant_paper_ui import _manual_quotes, rupees
+from quant_run_data import lake_cache_signature
 
 CONFIRM_KEY = 'basket_confirm_live'
 
@@ -193,7 +197,7 @@ def _render_monitor(root, confirmed):
             st.warning(f'Basket ledger unavailable · {exc}')
 
 
-def render_ce_pe_basket_page(lake_root=manual.LAKE):
+def _render_live(lake_root):
     root = Path(lake_root) / 'paper_trades'
     if st.session_state.pop('basket_reset_confirmation', False):
         _reset_confirmation()
@@ -208,3 +212,117 @@ def render_ce_pe_basket_page(lake_root=manual.LAKE):
         except (ValueError, OSError) as exc:
             st.warning(f'Basket builder unavailable · {exc}')
     _render_monitor(root, confirmed)
+
+
+@st.cache_data(show_spinner=False, ttl=120)
+def _backtest_coverage(lake_root, underlying, revision):
+    return basket.basket_backtest_coverage(underlying, lake_root=lake_root)
+
+
+def _backtest_results(result, label):
+    summary = result['summary']
+    st.caption(label)
+    for labels in (('Total Sessions', 'Target Hits', 'SL Hits', 'Trailing Lock Hits', 'EOD Exits'),
+                   ('Win Rate (%)', 'Gross P&L (₹)', 'Est. Charges (₹)', 'Net P&L (₹)'),
+                   ('Max Drawdown (₹)', 'Profit Factor', 'Skipped Sessions')):
+        for cell, name in zip(st.columns(len(labels)), labels):
+            value = summary[name]
+            if '₹' in name:
+                display = rupees(value)
+            elif value is None:
+                display = 'N/A'
+            elif name == 'Win Rate (%)':
+                display = f'{value:.2f}%'
+            elif name == 'Profit Factor':
+                display = '∞' if math.isinf(value) else f'{value:.2f}'
+            else:
+                display = str(value)
+            cell.metric(name, display)
+    if result['ledger'].empty:
+        st.info('No completed exits for this selection.')
+    else:
+        equity = result['equity_curve'].assign(Date=lambda frame: pd.to_datetime(frame['Date']))
+        chart, exits = st.columns([2, 1])
+        with chart:
+            st.markdown('#### Cumulative P&L')
+            st.line_chart(equity, x='Date', y='Cumulative P&L (₹)', color='#22d3ee')
+        with exits:
+            st.markdown('#### Exit Reason Breakdown')
+            counts = {'Target Hit': summary['Target Hits'], 'SL Hit': summary['SL Hits'],
+                      'EOD Exit': summary['EOD Exits'], 'Trailing Lock': summary['Trailing Lock Hits']}
+            st.bar_chart(pd.Series(counts, name='Sessions'), horizontal=True, color='#22d3ee')
+        st.markdown('#### Trade Ledger')
+        st.dataframe(result['ledger'], hide_index=True, width='stretch')
+    if not result['skipped'].empty:
+        with st.expander('Skipped Sessions'):
+            st.dataframe(result['skipped'], hide_index=True, width='stretch')
+
+
+def _render_backtest(lake_root):
+    with st.container(border=True, key='basket_backtest'):
+        st.subheader('Historical Basket Backtest')
+        underlying = st.selectbox('Underlying', list(manual.UNDERLYINGS), key='basket_bt_underlying')
+        try:
+            coverage = _backtest_coverage(str(lake_root), underlying, lake_cache_signature(lake_root))
+        except (ValueError, OSError, duckdb.Error) as exc:
+            st.warning(f'Unable to read historical basket coverage · {exc}')
+            return
+        if coverage is None:
+            st.info(f'No shared spot and paired option history for {underlying} in the local lake.')
+            return
+        earliest, latest, offsets = coverage
+        dates = st.columns(2)
+        start = dates[0].date_input('Start Date', max(earliest, latest - timedelta(days=29)),
+                                    min_value=earliest, max_value=latest, key=f'basket_bt_start_{underlying}')
+        end = dates[1].date_input('End Date', latest, min_value=earliest, max_value=latest,
+                                  key=f'basket_bt_end_{underlying}')
+        entries = st.columns(2)
+        entry = entries[0].time_input('Entry Time', time(9, 20), step=timedelta(minutes=1), key='basket_bt_entry')
+        exit_at = entries[1].time_input('EOD Exit Time', time(15, 15), step=timedelta(minutes=1), key='basket_bt_exit')
+        ce_choices = sorted(value for value in offsets['CE'] if value >= 0)
+        pe_choices = sorted((value for value in offsets['PE'] if value <= 0), reverse=True)
+        a, b, c = st.columns(3)
+        ce = a.selectbox('CE Offset (ATM+n)', ce_choices, key=f'basket_bt_ce_{underlying}',
+                         format_func=lambda value: f'ATM{value:+}' if value else 'ATM')
+        pe = b.selectbox('PE Offset (ATM-n)', pe_choices, key=f'basket_bt_pe_{underlying}',
+                         format_func=lambda value: f'ATM{value:+}' if value else 'ATM')
+        lots = c.number_input('Lots', min_value=1, value=1, step=1, key='basket_bt_lots')
+        a, b = st.columns(2)
+        target = a.number_input('Target Profit (₹)', min_value=0.01, value=500.0, step=50.0, key='basket_bt_target')
+        loss = b.number_input('Max Stop Loss (₹)', min_value=0.0, value=500.0, step=50.0,
+                              key='basket_bt_loss', help='Zero disables the combined stop loss.')
+        a, b, c = st.columns(3)
+        trailing = a.checkbox('Trailing Profit Lock', key='basket_bt_trailing')
+        charges = b.checkbox('Deduct Est. Brokerage/Taxes Buffer', key='basket_bt_charges')
+        expiry_only = c.checkbox('Expiry Days Only', key='basket_bt_expiry_only')
+        trigger = floor = None
+        if trailing:
+            a, b = st.columns(2)
+            trigger = a.number_input('Lock Trigger (₹)', min_value=0.01, value=300.0, step=50.0, key='basket_bt_trigger')
+            floor = b.number_input('Lock Floor (₹)', min_value=0.0, value=100.0, step=50.0, key='basket_bt_floor')
+        st.caption('Entries and exits use paired 1-minute closes in IST. The first exit check is the minute after entry.')
+        st.caption('Legacy rolling candles use the exchange calendar when the contract expiry is absent.')
+        if st.button('Run CE-PE Basket Backtest', type='primary', key='basket_bt_run',
+                     disabled=ce is None or pe is None):
+            st.session_state.pop('basket_bt_result', None)
+            try:
+                with st.spinner('Running the basket backtest…'):
+                    result = basket.backtest_ce_pe_basket(
+                        underlying, start, end, entry.strftime('%H:%M'), exit_at.strftime('%H:%M'), ce, pe, lots,
+                        target, loss, trigger, floor, charges, expiry_only, lake_root=lake_root)
+            except (ValueError, OSError, duckdb.Error) as exc:
+                st.warning(str(exc))
+            else:
+                st.session_state['basket_bt_result'] = (result, f'{underlying} · {start} to {end}')
+        if 'basket_bt_result' in st.session_state:
+            _backtest_results(*st.session_state['basket_bt_result'])
+
+
+def render_ce_pe_basket_page(lake_root=manual.LAKE):
+    live, history = st.tabs(('Live / Paper Basket', 'Basket Backtest'), key='basket_tabs', on_change='rerun')
+    if live.open:
+        with live:
+            _render_live(lake_root)
+    if history.open:
+        with history:
+            _render_backtest(lake_root)

@@ -6,6 +6,7 @@ from threading import Barrier, Event
 import unittest
 from unittest.mock import patch
 
+import pandas as pd
 from streamlit.testing.v1 import AppTest
 
 import quant_ce_pe_basket as basket
@@ -258,6 +259,134 @@ class BasketTests(unittest.TestCase):
         self.assertFalse(app.exception)
         self.assertEqual(basket.load_baskets(self.root)[0]['exit_reason'], 'TARGET_PROFIT_HIT')
         self.broker.assert_not_called()
+
+
+class BasketBacktestTests(unittest.TestCase):
+    days = ('2026-11-18', '2026-11-19', '2026-11-20')
+    expiry = '2026-11-23'
+
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.lake = Path(temp.name)
+        self.chunks = {}
+
+    def write(self, dataset, name, rows):
+        key = f'{dataset}/{name}'
+        path = self.lake / key / '2026-11-18.parquet'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        frame = pd.DataFrame(rows)
+        frame['timestamp'] = pd.to_datetime(frame.timestamp).dt.tz_localize(manual.IST)
+        frame.to_parquet(path, index=False)
+        self.chunks[key] = dict(status='complete', instrument=name, dataset=dataset,
+                                start=self.days[0], end='2026-11-25', path=path.relative_to(self.lake).as_posix())
+        (self.lake / 'ingestion_manifest.json').write_text(json.dumps({'chunks': self.chunks}), encoding='utf-8')
+
+    def fixture(self, *, gap=False, underlying='NIFTY', cycle='WEEK', lot_size=None):
+        rows = {side: [] for side in ('CE', 'PE')}
+        neighbor = {side: [] for side in rows}
+        spot = []
+        prices = {
+            'CE': [(120, 90, 107, 1), (120, 115, 1, 1), (120, 121, 121, 122)],
+            'PE': [(140, 180, 155, 1), (140, 135, 1, 1), (140, 141, 142, 141)],
+        }
+        for day_index, day in enumerate(self.days):
+            for minute in range(4):
+                ts = f'{day} 09:{20+minute}'
+                spot.append(dict(timestamp=ts, close=24000))
+                for side in rows:
+                    candle = dict(timestamp=ts, strike=24000, open=1, close=prices[side][day_index][minute],
+                                  contract_expiry=self.expiry, lot_size=lot_size)
+                    if day_index == 0 and minute == 1:
+                        rows[side].append(dict(candle, strike=24100, close=999))
+                        neighbor[side].append(candle)
+                    elif not (gap and day_index == 2 and side == 'PE' and minute == 1):
+                        rows[side].append(candle)
+        self.write('index_spot_1m', underlying, spot)
+        for side in rows:
+            self.write('options_rolling_1m', f'{underlying}_{side}_ATM_{cycle}1', rows[side])
+            self.write('options_rolling_1m', f'{underlying}_{side}_ATM-1_{cycle}1', neighbor[side])
+
+    def run_backtest(self, underlying='NIFTY', **kwargs):
+        return basket.backtest_ce_pe_basket(underlying, self.days[0], self.days[-1],
+                                           exit_time='09:23', lake_root=self.lake, **kwargs)
+
+    def test_multisession_target_stop_and_eod_use_frozen_strikes_and_exact_minutes(self):
+        self.fixture()
+        result = self.run_backtest()
+        ledger, summary = result['ledger'], result['summary']
+        self.assertEqual(ledger['Exit Reason'].tolist(), ['TARGET_PROFIT_HIT', 'MAX_LOSS_HIT', 'EOD_EXIT'])
+        self.assertEqual(ledger['Exit Time'].tolist(), ['09:21', '09:21', '09:23'])
+        self.assertEqual(ledger['CE Strike'].tolist(), [24000, 24000, 24000])
+        self.assertEqual(ledger['CE Entry'].tolist(), [120, 120, 120])
+        self.assertEqual(ledger['CE Exit'].tolist(), [90, 115, 122])
+        self.assertEqual(ledger['PE Entry'].tolist(), [140, 140, 140])
+        self.assertEqual(ledger['PE Exit'].tolist(), [180, 135, 141])
+        self.assertEqual(ledger['Net P&L (₹)'].tolist(), [650, -650, 195])
+        self.assertEqual(result['equity_curve']['Cumulative P&L (₹)'].tolist(), [650, 0, 195])
+        self.assertEqual([summary[key] for key in ('Total Sessions', 'Target Hits', 'SL Hits', 'EOD Exits',
+                                                   'Win Rate (%)', 'Net P&L (₹)', 'Max Drawdown (₹)', 'Profit Factor')],
+                         [3, 1, 1, 1, 66.67, 195, 650, 1.3])
+        self.assertEqual(basket.basket_backtest_coverage('NIFTY', lake_root=self.lake)[:2],
+                         (pd.Timestamp(self.days[0]).date(), pd.Timestamp(self.days[-1]).date()))
+
+    def test_missing_minute_is_reported_instead_of_filling_at_a_later_bar(self):
+        self.fixture(gap=True)
+        result = self.run_backtest()
+        self.assertEqual(result['summary']['Total Sessions'], 2)
+        self.assertEqual(result['skipped'].iloc[0].to_dict(),
+                         {'Date': self.days[-1], 'Reason': 'Missing or conflicting fixed-strike quote at 09:21'})
+
+    def test_wider_offsets_use_their_own_stored_entry_strikes(self):
+        self.fixture()
+        for side, offset, strike, price in (('CE', '+2', 24200, 90), ('PE', '-3', 23850, 70)):
+            self.write('options_rolling_1m', f'NIFTY_{side}_ATM{offset}_WEEK1', [
+                dict(timestamp=f'{self.days[0]} 09:20', contract_expiry=self.expiry, strike=strike, close=price),
+                dict(timestamp=f'{self.days[0]} 09:21', contract_expiry=self.expiry, strike=strike, close=price + 30),
+            ])
+        result = self.run_backtest(ce_strike_offset=2, pe_strike_offset=-3)
+        ledger = result['ledger']
+        self.assertEqual(ledger[['CE Strike', 'PE Strike', 'Net P&L (₹)']].iloc[0].tolist(), [24200, 23850, 3900])
+        self.assertEqual(result['summary']['Skipped Sessions'], 2)
+
+    def test_recorded_expiry_filter_banknifty_lot_metadata_and_charges(self):
+        self.expiry = self.days[-1]
+        self.fixture(underlying='BANKNIFTY', cycle='MONTH', lot_size=40)
+        result = self.run_backtest('BANKNIFTY', lots=2, expiry_days_only=True, include_charges_buffer=True)
+        ledger = result['ledger']
+        self.assertEqual(ledger['Date'].tolist(), [self.expiry])
+        self.assertEqual((ledger.iloc[0]['Qty per Leg'], ledger.iloc[0]['Gross P&L (₹)']), (80, 240))
+        summary = result['summary']
+        self.assertGreater(summary['Est. Charges (₹)'], 0)
+        self.assertAlmostEqual(summary['Net P&L (₹)'], 240 - summary['Est. Charges (₹)'])
+
+    def test_trailing_lock_uses_the_same_combined_threshold_rule(self):
+        self.fixture()
+        result = self.run_backtest(target_profit_inr=1000, trailing_lock_trigger_inr=300,
+                                   trailing_lock_floor_inr=130)
+        first = result['ledger'].iloc[0]
+        self.assertEqual((first['Exit Reason'], first['Exit Time'], first['Net P&L (₹)']),
+                         ('TRAILING_LOCK_HIT', '09:22', 130))
+        self.assertEqual(result['summary']['Trailing Lock Hits'], 1)
+
+    def test_historical_tab_renders_metrics_and_preserves_paper_ticket(self):
+        self.fixture()
+        app = AppTest.from_string('from quant_ce_pe_basket_ui import render_ce_pe_basket_page\n'
+                                  f'render_ce_pe_basket_page({str(self.lake)!r})', default_timeout=10)
+        app.session_state['basket_tabs'] = 'Basket Backtest'
+        app.run()
+        self.assertFalse(app.exception)
+        self.assertEqual([tab.label for tab in app.tabs], ['Live / Paper Basket', 'Basket Backtest'])
+        self.assertEqual(app.date_input(key='basket_bt_end_NIFTY').value, pd.Timestamp(self.days[-1]).date())
+        app.time_input(key='basket_bt_exit').set_value(datetime.strptime('09:23', '%H:%M').time()).run()
+        app.button(key='basket_bt_run').click().run()
+        self.assertFalse(app.exception)
+        self.assertEqual({metric.label: metric.value for metric in app.metric}['Total Sessions'], '3')
+        self.assertEqual(len(app.dataframe), 1)
+        app.session_state['basket_tabs'] = 'Live / Paper Basket'
+        app.run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.radio(key='basket_mode').value, 'PAPER')
 
 
 if __name__ == '__main__':

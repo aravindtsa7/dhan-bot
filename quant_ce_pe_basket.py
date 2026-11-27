@@ -1,18 +1,24 @@
 """Paired option entries, combined P&L and a server-side square-off monitor."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from functools import lru_cache
 import json
 import logging
 from pathlib import Path
+import re
 from threading import Event, Lock, RLock, Thread
 import time
 from uuid import uuid4
 
+import pandas as pd
+
 from quant_backtester import Config, fees
+from quant_calendar import expiries, regular_session
+from quant_lake import QuantDataLake
 import quant_manual_options as manual
-from quant_publication import _json as atomic_json, publication_lock, recover_publication
+from quant_publication import _json as atomic_json, assert_publication_ready, publication_lock, recover_publication
+from quant_run_data import verify_files
 
 FILE = 'ce_pe_baskets.json'
 SIDES = ('PE', 'CE')
@@ -479,3 +485,256 @@ def basket_monitor_status(root=None):
     root = _root(root)
     running = _monitors.get(root)
     return bool(running and running[0].is_alive() and not running[1].is_set()), _monitor_errors.get(root)
+
+
+_LEDGER_COLUMNS = ('Date', 'CE Strike', 'PE Strike', 'CE Entry', 'CE Exit', 'PE Entry', 'PE Exit',
+                   'Exit Time', 'Exit Reason', 'Net P&L (₹)', 'Gross P&L (₹)', 'Est. Charges (₹)', 'Qty per Leg')
+_FRONT_STREAM = re.compile(r'(CE|PE)_(ATM(?:[+-][1-9][0-9]*)?)_(WEEK|MONTH)1')
+
+
+def _historical_sources(lake, underlying):
+    spot = {}
+    options = {'WEEK': {}, 'MONTH': {}}
+    for record in lake.manifest['chunks'].values():
+        if record['status'] != 'complete':
+            continue
+        dataset, name = record['dataset'], record['instrument']
+        if name == underlying and dataset in ('index_spot_1m', 'spot_1m'):
+            spot.setdefault(dataset, []).append(record)
+        if dataset == 'options_rolling_1m' and name.startswith(underlying + '_'):
+            match = _FRONT_STREAM.fullmatch(name[len(underlying) + 1:])
+            if match:
+                side, offset, cycle = match.groups()
+                options[cycle].setdefault((side, offset), []).append(record)
+    preferred = ('MONTH', 'WEEK') if underlying == 'BANKNIFTY' else ('WEEK', 'MONTH')
+    cycle = next((kind for kind in preferred if {side for side, _ in options[kind]} == set(SIDES)), None)
+    return spot.get('index_spot_1m', spot.get('spot_1m', [])), options[cycle] if cycle else {}, cycle
+
+
+def _check_generation(lake, generation):
+    if assert_publication_ready(lake.root) != generation:
+        raise ValueError('The lake changed during the basket query. Run it again.')
+
+
+def basket_backtest_coverage(underlying, *, lake_root=manual.LAKE):
+    """Find actual shared session dates and offsets from the committed lake."""
+    root = Path(lake_root)
+    generation = assert_publication_ready(root)
+    with QuantDataLake(root) as lake:
+        spot, streams, _ = _historical_sources(lake, underlying.upper())
+        if not spot or not streams:
+            return None
+        groups = [spot] + [[record for key, records in streams.items() if key[0] == side for record in records]
+                           for side in SIDES]
+        common = None
+        for records in groups:
+            files = [str(root / record['path']) for record in records]
+            days = {row[0] for row in lake.db.execute(
+                'SELECT DISTINCT timestamp::DATE FROM read_parquet(?, union_by_name=true)', [files]).fetchall()}
+            common = days if common is None else common & days
+        _check_generation(lake, generation)
+    if not common:
+        return None
+    offsets = {side: sorted(0 if name == 'ATM' else int(name[3:])
+                            for stream_side, name in streams if stream_side == side) for side in SIDES}
+    return min(common), max(common), offsets
+
+
+def _history_inputs(underlying, start, end, entry, exit_min, lake_root):
+    root = Path(lake_root)
+    generation = assert_publication_ready(root)
+    with QuantDataLake(root) as lake:
+        spot_records, streams, cycle = _historical_sources(lake, underlying)
+        if not spot_records or not streams:
+            return pd.DataFrame(), {}, cycle
+        records = spot_records + [record for group in streams.values() for record in group]
+        verify_files(root, [r for r in records if r['start'] < end and r['end'] > start])
+        spot = lake.query(underlying, start, end, dataset=spot_records[0]['dataset'])
+        data = []
+        for (side, offset), group in streams.items():
+            frame = lake.query(group[0]['instrument'], start, end, dataset='options_rolling_1m')
+            if frame.empty:
+                continue
+            minute = frame.timestamp.dt.hour * 60 + frame.timestamp.dt.minute
+            fields = ['timestamp', 'strike', 'close', 'contract_expiry', 'lot_size', 'candle_source']
+            frame = frame.reindex(columns=fields).loc[minute.between(entry, exit_min)].copy()
+            frame['side'], frame['offset'], frame['minute'] = side, offset, minute
+            frame['date'] = frame.timestamp.dt.strftime('%Y-%m-%d')
+            data.append(frame)
+        _check_generation(lake, generation)
+    option_days = dict(tuple(pd.concat(data, ignore_index=True).groupby('date'))) if data else {}
+    return spot, option_days, cycle
+
+
+@lru_cache(maxsize=6)
+def _inferred_expiries(underlying, cycle):
+    if underlying != 'BANKNIFTY' and cycle == 'WEEK':
+        return expiries(underlying)
+    if underlying != 'BANKNIFTY':
+        dates = expiries(underlying)
+        return tuple(day for day, following in zip(dates, (*dates[1:], '2027-01-01')) if day[:7] != following[:7])
+    # NSE/FAOP/65336, 67338 and 68747. Use the lake's regular-session holidays.
+    result = []
+    for year in (2025, 2026):
+        for month in range(1, 13):
+            next_month = date(year + (month == 12), month % 12 + 1, 1)
+            last = next_month - timedelta(days=1)
+            weekday = 3 if last < date(2025, 9, 1) else 1
+            last -= timedelta(days=(last.weekday() - weekday) % 7)
+            while not regular_session(last):
+                last -= timedelta(days=1)
+            result.append(last.isoformat())
+    return tuple(result)
+
+
+def _historical_qty(underlying, expiry, legs, lots):
+    sizes = {manual._integer(leg.lot_size) for leg in legs if not pd.isna(leg.lot_size)}
+    if sizes:
+        return next(iter(sizes)) * lots if len(sizes) == 1 and None not in sizes else None
+    if expiry is None or expiry[:4] not in ('2025', '2026'):
+        return None
+    if underlying == 'NIFTY':
+        size = 25 if expiry == '2025-01-30' else 75 if expiry <= '2025-12-30' else 65
+    elif underlying == 'SENSEX':
+        size = 10 if expiry in ('2025-01-03', '2025-01-28') else 20
+    else:
+        # NSE/FAOP/64625, 67372 and 70616 apply by contract expiry.
+        size = (15 if expiry[:7] == '2025-01' else 30 if expiry <= '2025-06-26' else
+                35 if expiry <= '2025-12-30' else 30)
+    return size * lots
+
+
+def _clock_minute(value):
+    if not re.fullmatch(r'[0-9]{2}:[0-9]{2}', str(value)):
+        raise ValueError('Entry and exit times must use HH:MM in IST.')
+    stamp = datetime.strptime(str(value), '%H:%M')
+    return stamp.hour * 60 + stamp.minute
+
+
+def _option_close(row):
+    if isinstance(row.candle_source, str) and row.candle_source in ('synthetic_ffill', 'quarantine_volume_zero'):
+        return None
+    return manual._price(row.close)
+
+
+def _session_backtest(day, spot_close, options, offsets, underlying, expiry_only,
+                      inferred_expiry, entry, exit_min, lots, rules, charge_buffer):
+    if options is None:
+        return None if expiry_only and inferred_expiry and inferred_expiry != day else 'No option candles'
+    rows = list(options.itertuples(index=False))
+    entries = [row for row in rows if row.minute == entry and (row.side, row.offset) in offsets]
+    recorded = {str(pd.Timestamp(row.contract_expiry).date()) for row in entries if not pd.isna(row.contract_expiry)}
+    expiry = next(iter(recorded)) if len(recorded) == 1 else inferred_expiry
+    if expiry_only:
+        if expiry is None:
+            return 'Expiry date unavailable'
+        if expiry != day:
+            return None
+    if len(recorded) > 1 or (recorded and any(pd.isna(row.contract_expiry) for row in entries)) or (expiry and expiry < day):
+        return 'Entry legs disagree on expiry or are expired'
+    if manual._price(spot_close) is None:
+        return 'Missing entry-minute spot candle'
+    legs = {row.side: row for row in entries
+            if _option_close(row) is not None and manual._price(row.strike) is not None}
+    if len(entries) != 2 or set(legs) != set(SIDES):
+        return 'Missing valid entry candle for either selected offset'
+    qty = _historical_qty(underlying, expiry, entries, lots)
+    if qty is None:
+        return 'Lot size unavailable or inconsistent'
+
+    entry_prices = {side: _option_close(leg) for side, leg in legs.items()}
+    strikes = {side: leg.strike for side, leg in legs.items()}
+    quotes = {}
+    for row in rows:
+        if row.minute <= entry or row.strike != strikes[row.side]:
+            continue
+        if recorded and (pd.isna(row.contract_expiry) or str(pd.Timestamp(row.contract_expiry).date()) != expiry):
+            continue
+        if not recorded and not pd.isna(row.contract_expiry):
+            continue
+        if (price := _option_close(row)) is not None:
+            quotes.setdefault((row.minute, row.side), set()).add(price)
+    rules = dict(rules, trailing_armed=False)
+    config = _fee_config(underlying)
+    for minute in range(entry + 1, exit_min + 1):
+        prices = [quotes.get((minute, side), set()) for side in SIDES]
+        time_label = f'{minute // 60:02}:{minute % 60:02}'
+        if any(len(values) != 1 for values in prices):
+            return f'Missing or conflicting fixed-strike quote at {time_label}'
+        exits = {side: next(iter(values)) for side, values in zip(SIDES, prices)}
+        gross = round(sum(round((exits[side] - entry_prices[side]) * qty, 2) for side in SIDES), 2)
+        charges = (round(sum(fees(config, entry_prices[side], exits[side], qty, day)['total_cost']
+                             for side in SIDES), 2) if charge_buffer else 0.0)
+        net = round(gross - charges, 2)
+        reason = _reason(rules, net)
+        if reason or minute == exit_min:
+            return (day, strikes['CE'], strikes['PE'], entry_prices['CE'], exits['CE'], entry_prices['PE'],
+                    exits['PE'], time_label, reason or 'EOD_EXIT', net, gross, charges, qty)
+
+
+def backtest_ce_pe_basket(underlying, start_date, end_date, entry_time='09:20', exit_time='15:15',
+                         ce_strike_offset=0, pe_strike_offset=0, lots=1, target_profit_inr=500.0,
+                         max_loss_inr=500.0, trailing_lock_trigger_inr=None, trailing_lock_floor_inr=None,
+                         include_charges_buffer=False, expiry_days_only=False, *, lake_root=manual.LAKE):
+    """Return summary, ledger, equity_curve and skipped sessions for an inclusive IST date range."""
+    underlying = underlying.upper()
+    start, end = date.fromisoformat(str(start_date)), date.fromisoformat(str(end_date))
+    entry, exit_min = _clock_minute(entry_time), _clock_minute(exit_time)
+    lots = manual._integer(lots)
+    target = manual._price(target_profit_inr)
+    loss = 0 if max_loss_inr == 0 else manual._price(max_loss_inr)
+    trigger = manual._price(trailing_lock_trigger_inr)
+    floor = 0 if trailing_lock_floor_inr == 0 else manual._price(trailing_lock_floor_inr)
+    if underlying not in manual.UNDERLYINGS or start > end or entry >= exit_min:
+        raise ValueError('Choose a supported underlying and valid date and intraday time ranges.')
+    if not lots or not target or loss is None:
+        raise ValueError('Enter positive lots and target, and a nonnegative max stop loss.')
+    if (trailing_lock_trigger_inr is not None or trailing_lock_floor_inr is not None) and (
+            trigger is None or floor is None or not floor < trigger):
+        raise ValueError('The trailing lock requires 0 ≤ floor < trigger.')
+    offsets = set()
+    for side, value in (('CE', ce_strike_offset), ('PE', pe_strike_offset)):
+        offset = int(value)
+        if offset != value or (offset < 0 if side == 'CE' else offset > 0):
+            raise ValueError('CE offsets must be nonnegative integers and PE offsets nonpositive integers.')
+        offsets.add((side, f'ATM{offset:+}' if offset else 'ATM'))
+    rules = dict(target_profit_inr=target, max_loss_inr=loss,
+                 trailing_lock_trigger_inr=trigger, trailing_lock_floor_inr=floor)
+    spot, option_days, cycle = _history_inputs(underlying, start.isoformat(), (end + timedelta(days=1)).isoformat(),
+                                               entry, exit_min, lake_root)
+    trades, skipped = [], []
+    if not spot.empty:
+        minute = spot.timestamp.dt.hour * 60 + spot.timestamp.dt.minute
+        sessions = spot.timestamp.dt.strftime('%Y-%m-%d')
+        valid_entry = minute.eq(entry)
+        if 'candle_source' in spot:
+            valid_entry &= ~spot.candle_source.isin(('synthetic_ffill', 'quarantine_volume_zero'))
+        spot_entry = dict(zip(sessions[valid_entry], spot.loc[valid_entry, 'close']))
+        calendar = _inferred_expiries(underlying, cycle)
+        for day in sorted(sessions.unique()):
+            inferred = next((expiry for expiry in calendar if expiry >= day), None) if day >= '2025-01-01' else None
+            trade = _session_backtest(day, spot_entry.get(day), option_days.get(day), offsets, underlying,
+                                      expiry_days_only, inferred, entry, exit_min, lots, rules, include_charges_buffer)
+            if isinstance(trade, str):
+                skipped.append((day, trade))
+            elif trade is not None:
+                trades.append(trade)
+    ledger = pd.DataFrame(trades, columns=_LEDGER_COLUMNS)
+    pnl = pd.Series(ledger['Net P&L (₹)'], dtype=float)
+    cumulative = pnl.cumsum().round(2)
+    gains, losses = pnl[pnl > 0].sum(), -pnl[pnl < 0].sum()
+    counts = ledger['Exit Reason'].value_counts()
+    summary = {
+        'Total Sessions': len(ledger), 'Target Hits': int(counts.get('TARGET_PROFIT_HIT', 0)),
+        'SL Hits': int(counts.get('MAX_LOSS_HIT', 0)), 'EOD Exits': int(counts.get('EOD_EXIT', 0)),
+        'Trailing Lock Hits': int(counts.get('TRAILING_LOCK_HIT', 0)), 'Skipped Sessions': len(skipped),
+        'Win Rate (%)': round(100 * (pnl > 0).mean(), 2) if len(pnl) else None,
+        'Gross P&L (₹)': round(float(ledger['Gross P&L (₹)'].sum()), 2),
+        'Est. Charges (₹)': round(float(ledger['Est. Charges (₹)'].sum()), 2),
+        'Net P&L (₹)': round(float(pnl.sum()), 2),
+        'Max Drawdown (₹)': round(float((cumulative.cummax().clip(lower=0) - cumulative).max()), 2) if len(pnl) else 0.0,
+        'Profit Factor': round(float(gains / losses), 2) if losses else float('inf') if gains else None,
+    }
+    return dict(summary=summary, ledger=ledger,
+                equity_curve=pd.DataFrame({'Date': ledger['Date'], 'Cumulative P&L (₹)': cumulative}),
+                skipped=pd.DataFrame(skipped, columns=['Date', 'Reason']))

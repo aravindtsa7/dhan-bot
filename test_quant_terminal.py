@@ -228,7 +228,8 @@ class TerminalUITests(unittest.TestCase):
         self.assertIn('GOLDM',app.selectbox(key='bt_instrument').options)
         for page in PAGES:
             app.radio(key='page').set_value(page).run();self.clean(app)
-            self.assertEqual(len(app.tabs),0)
+            labels = ['Live / Paper Basket', 'Basket Backtest'] if page == 'CE-PE Basket' else []
+            self.assertEqual([tab.label for tab in app.tabs], labels)
         app.radio(key='page').set_value('Backtests').run()
         app.text_input(key='search').set_value('does-not-exist').run();self.clean(app)
         self.assertTrue(any('No matches' in i.value for i in app.info))
