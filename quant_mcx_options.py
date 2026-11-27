@@ -1,6 +1,8 @@
 """Commodity option contracts and MCX execution ledgers."""
 from functools import lru_cache
 import math
+from threading import Lock
+import time
 
 import pandas as pd
 
@@ -20,6 +22,10 @@ PREMIUM_MULTIPLIERS = {
 }
 ALIASES = {'NATURALGASM': 'NATGASMINI', 'NATURALGASMINI': 'NATGASMINI'}
 BROKERAGE_PER_ORDER = 20.0
+QUOTE_CACHE_SECONDS = 1.0
+_quote_lock = Lock()
+_quote_cache = {False: {}, True: {}}
+_last_ltps = {}
 
 
 def estimate_mcx_option_charges(contract, entry, exit_price, quantity, *, extra_exits=0):
@@ -121,8 +127,46 @@ def resolve_mcx_option_contract(underlying, expiry, strike, option_type, master_
     return dict(matches[0])
 
 
-def fetch_mcx_option_ltp(security_id):
-    return manual.fetch_option_ltp(security_id, SEGMENT)
+def fetch_mcx_market_ltps(instruments, *, fresh_only=False):
+    """Share one-second quote results across the watcher and Streamlit sessions."""
+    instruments = set(instruments)
+    if not instruments:
+        return {}
+    with _quote_lock:
+        cache = _quote_cache[fresh_only]
+        now = time.monotonic()
+        missing = {key for key in instruments if now - cache.get(key, (-math.inf, None))[0] >= QUOTE_CACHE_SECONDS}
+        if missing:
+            prices = (manual.fetch_market_ltps(missing, fresh_only=True) if fresh_only else
+                      manual.fetch_market_ltps(missing))
+            cache.update({key: (now, prices.get(key)) for key in missing})
+            if fresh_only:
+                _quote_cache[False].update({key: (now, price) for key, price in prices.items()})
+            _last_ltps.update({key: price for key, price in prices.items() if key[0] == SEGMENT})
+        return {key: cache[key][1] for key in instruments if cache[key][1] is not None}
+
+
+def fetch_mcx_option_ltp(security_id, *, fresh_only=False):
+    """Fetch one LTP or a mapping keyed by (segment, ID) for a batch of IDs."""
+    if isinstance(security_id, (int, str)):
+        key = SEGMENT, str(security_id)
+        return fetch_mcx_market_ltps({key}, fresh_only=fresh_only).get(key)
+    return fetch_mcx_market_ltps({(SEGMENT, str(sid)) for sid in security_id}, fresh_only=fresh_only)
+
+
+def mcx_open_quote_keys(positions, baskets):
+    keys = {(SEGMENT, position['security_id']) for position in positions if position['status'] == 'OPEN'}
+    keys.update((SEGMENT, leg['security_id']) for item in baskets if item['status'] not in basket.DONE
+                for leg in item['legs'].values() if leg['quantity'])
+    return keys
+
+
+def _display_quotes(quotes):
+    if quotes is None:
+        return None
+    # Keep the last good quote through a feed outage for display only.
+    with _quote_lock:
+        return _last_ltps | quotes
 
 
 def place_mcx_manual_order(contract, lots=1, **kwargs):
@@ -142,7 +186,7 @@ def update_mcx_manual_targets(position_id, **kwargs):
 
 
 def load_mcx_manual_positions(root=manual.PAPER_ROOT, *, quotes=None):
-    return manual.load_manual_positions(root, ledger=MCX_LEDGER, quotes=quotes)
+    return manual.load_manual_positions(root, ledger=MCX_LEDGER, quotes=_display_quotes(quotes))
 
 
 def load_mcx_manual_orders(root=manual.PAPER_ROOT):
@@ -162,8 +206,8 @@ def close_mcx_basket(basket_id, reason='MANUAL_EXIT', **kwargs):
     return basket.close_basket(basket_id, reason, ledger=MCX_LEDGER, **kwargs)
 
 
-def load_mcx_baskets(root=manual.PAPER_ROOT):
-    return basket.load_baskets(root, ledger=MCX_LEDGER)
+def load_mcx_baskets(root=manual.PAPER_ROOT, *, quotes=None):
+    return basket.load_baskets(root, ledger=MCX_LEDGER, quotes=_display_quotes(quotes))
 
 
 def evaluate_and_manage_mcx_baskets(root=manual.PAPER_ROOT, *, quotes=None):

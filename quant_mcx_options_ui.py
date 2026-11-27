@@ -7,7 +7,8 @@ import streamlit as st
 import quant_ce_pe_basket as baskets
 import quant_manual_options as manual
 import quant_mcx_options as mcx
-from quant_paper_ui import _manual_quotes, rupees
+from quant_paper_ui import rupees
+from quant_publication import PublicationBusyError
 
 
 def _confirmation(prefix, has_live):
@@ -79,9 +80,9 @@ def _manual_builder(lake_root, root, mode, confirmed):
     side = side_col.selectbox('Option Type', ('CE', 'PE'), key='mcx_manual_side')
     with strike_col:
         contract = _leg(lake_root, 'mcx_manual', name, expiry, side)
-    refresh = st.button('Refresh LTP', key='mcx_manual_refresh', disabled=contract is None)
+    st.button('Refresh LTP', key='mcx_manual_refresh', disabled=contract is None)
     key = (mcx.SEGMENT, contract['security_id']) if contract else None
-    quotes = _manual_quotes([key] if key else [], refresh=refresh)
+    quotes = mcx.fetch_mcx_option_ltp([key[1]]) if key else {}
     _leg_badge(contract, quotes)
     a, b, c = st.columns(3)
     order = a.selectbox('Order Type', ('MARKET', 'LIMIT'), key='mcx_manual_order')
@@ -113,33 +114,49 @@ def _manual_builder(lake_root, root, mode, confirmed):
             'mcx_manual', root, live=mode == 'LIVE', start=auto)
 
 
+def _monitor_quotes(positions, items):
+    keys = mcx.mcx_open_quote_keys(positions, items)
+    fresh_only = any(item['mode'] == 'LIVE' and item['status'] == 'ACTIVE' for item in items)
+    return mcx.fetch_mcx_option_ltp({sid for _, sid in keys}, fresh_only=fresh_only)
+
+
 @st.fragment(run_every='1s')
 def _manual_monitor(root, confirmed):
+    try:
+        quotes = _monitor_quotes(mcx.load_mcx_manual_positions(root), mcx.load_mcx_baskets(root))
+        positions = [p for p in mcx.load_mcx_manual_positions(root, quotes=quotes)
+                     if p['status'] in ('OPEN', 'ENTRY PENDING', 'EXIT PENDING')]
+        orders = [row for row in mcx.load_mcx_manual_orders(root) if row['side'] == 'SELL' and row['status'] == 'TRADED']
+    except PublicationBusyError:
+        return
+    except (OSError, ValueError) as exc:
+        st.warning(f'MCX positions unavailable · {exc}')
+        return
     st.subheader('Open MCX Positions')
-    positions = [p for p in mcx.load_mcx_manual_positions(root)
-                 if p['status'] in ('OPEN', 'ENTRY PENDING', 'EXIT PENDING')]
     if not positions:
         st.info('No open MCX positions.')
     if any(p['status'] != 'OPEN' for p in positions):
         if st.button('Refresh LIVE order status', key='mcx_manual_sync'):
-            manual.refresh_manual_orders(root, ledger=mcx.MCX_LEDGER)
-            st.rerun()
-    keys = [(mcx.SEGMENT, p['security_id']) for p in positions if p['status'] == 'OPEN' and not manual._is_watched(p)]
-    quotes = _manual_quotes(keys)
+            try:
+                manual.refresh_manual_orders(root, ledger=mcx.MCX_LEDGER)
+            except PublicationBusyError:
+                return
+            except (OSError, ValueError) as exc:
+                st.warning(str(exc))
+            else:
+                st.rerun()
     for p in positions:
         key = mcx.SEGMENT, p['security_id']
-        ltp = p['current_ltp'] or quotes.get(key)
-        if ltp:
-            quotes[key] = ltp
-        marked = manual._mark(p, quotes)
+        ltp = p['current_ltp']
         position_id = p['id']
         live = p['mode'] == 'LIVE'
         with st.container(border=True):
             title, mark, pnl, watch, action = st.columns([2.4, 1.2, 1.3, 1.25, .65], vertical_alignment='center')
             title.markdown(f"**{p['trading_symbol']}**")
             title.caption(f"{p['mode']} · BUY · {p['quantity']} contracts · Entry {rupees(p['entry_price'])}")
-            mark.metric('Live LTP', rupees(ltp))
-            pnl.metric('Unrealized P&L', rupees(marked['unrealized_pnl']))
+            mark.metric('Live LTP', rupees(ltp),
+                        help='Last available quote.' if ltp is not None and key not in quotes else None)
+            pnl.metric('Unrealized P&L', rupees(p['unrealized_pnl']))
             status = p['status'] if p['status'] != 'OPEN' else 'Off'
             if p['status'] == 'OPEN' and p['auto_exit_enabled']:
                 status = p.get('auto_exit_reason') or ('Breakeven armed' if p.get('trailing_breakeven_armed')
@@ -148,7 +165,8 @@ def _manual_monitor(root, confirmed):
             watch.write(status)
             if action.button('Exit', key=f'mcx_exit_{position_id}',
                              disabled=p['status'] != 'OPEN' or (live and not confirmed)):
-                _action(lambda: mcx.exit_mcx_manual_position(position_id, ltp=ltp, live_confirmed=confirmed, root=root),
+                _action(lambda: mcx.exit_mcx_manual_position(position_id, ltp=quotes.get(key),
+                                                             live_confirmed=confirmed, root=root),
                         'mcx_manual', root, live=live)
             if error := manual.manual_watch_error(position_id, root):
                 st.warning(error)
@@ -171,7 +189,6 @@ def _manual_monitor(root, confirmed):
         _action(lambda: mcx.exit_all_mcx_manual_positions(root=root, quotes=quotes, live_confirmed=confirmed),
                 'mcx_manual', root, live=live)
     with st.expander('Closed MCX Order History'):
-        orders = [row for row in mcx.load_mcx_manual_orders(root) if row['side'] == 'SELL' and row['status'] == 'TRADED']
         _history(orders, {'timestamp': 'Time (IST)', 'symbol': 'Symbol', 'mode': 'Mode', 'filled_qty': 'Contracts',
                           'fill_price': 'Exit Price', 'realized_pnl': 'Realized P&L (₹)', 'exit_reason': 'Exit Reason'})
 
@@ -190,8 +207,8 @@ def _basket_builder(lake_root, root, mode, confirmed):
     for side, column in zip(baskets.SIDES, leg_columns):
         with column:
             legs[side] = _leg(lake_root, 'mcx_basket', name, expiry, side)
-    refresh = st.button('Refresh Leg LTP', key='mcx_basket_refresh', disabled=not expiry)
-    quotes = _manual_quotes([(mcx.SEGMENT, leg['security_id']) for leg in legs.values() if leg], refresh=refresh)
+    st.button('Refresh Leg LTP', key='mcx_basket_refresh', disabled=not expiry)
+    quotes = mcx.fetch_mcx_option_ltp([leg['security_id'] for leg in legs.values() if leg])
     for side, column in zip(baskets.SIDES, leg_columns):
         with column:
             _leg_badge(legs[side], quotes)
@@ -222,8 +239,15 @@ def _basket_builder(lake_root, root, mode, confirmed):
 
 @st.fragment(run_every='1s')
 def _basket_monitor(root, confirmed):
+    try:
+        quotes = _monitor_quotes(mcx.load_mcx_manual_positions(root), mcx.load_mcx_baskets(root))
+        items = mcx.load_mcx_baskets(root, quotes=quotes)
+    except PublicationBusyError:
+        return
+    except (OSError, ValueError) as exc:
+        st.warning(f'MCX baskets unavailable · {exc}')
+        return
     st.subheader('Active MCX Baskets')
-    items = mcx.load_mcx_baskets(root)
     active = [item for item in items if item['status'] not in baskets.DONE]
     if not active:
         st.info('No active MCX baskets.')
@@ -236,8 +260,11 @@ def _basket_monitor(root, confirmed):
             for side, column in zip(baskets.SIDES, (a, b)):
                 leg = item['legs'][side]
                 mark = marks.get(side, {})
-                column.metric(f'{side} Entry vs LTP', f"{rupees(leg['entry_price'])} → {rupees(mark.get('ltp'))}",
-                              delta=rupees(mark['pnl']) if mark.get('pnl') is not None else None)
+                ltp = mark.get('ltp')
+                key = mcx.SEGMENT, leg['security_id']
+                column.metric(f'{side} Entry vs LTP', f"{rupees(leg['entry_price'])} → {rupees(ltp)}",
+                              delta=rupees(mark['pnl']) if mark.get('pnl') is not None else None,
+                              help='Last available quote.' if ltp is not None and key not in quotes else None)
                 column.caption(leg['trading_symbol'])
             mtm, target = item.get('net_mtm'), item['target_profit_inr']
             c.metric('Combined Net MTM', rupees(mtm))

@@ -57,6 +57,13 @@ def _read(root, ledger=manual.EQUITY_LEDGER):
     return baskets
 
 
+def _snapshot(root, ledger):
+    if not (root / ledger.baskets).is_file():
+        return []
+    with publication_lock(root, ledger.basket_namespace):
+        return _read(root, ledger)
+
+
 def _key(leg):
     return leg['exchange_segment'], leg['security_id']
 
@@ -103,13 +110,16 @@ def _valuation(basket, prices, at):
                 effective_mtm=net, checked_at=at if any(ltp is not None for ltp in prices.values()) else None)
 
 
-def load_baskets(root=None, *, ledger=manual.EQUITY_LEDGER):
+def load_baskets(root=None, *, quotes=None, ledger=manual.EQUITY_LEDGER):
     """Return durable basket state with the latest marks from this server process."""
     root = _root(root)
-    baskets = _read(root, ledger)
-    acquired_at, prices = _marks.get((root, ledger), (0, {}))
-    if time.time() - acquired_at > 5:
-        prices = {}
+    baskets = _snapshot(root, ledger)
+    if quotes is None:
+        acquired_at, prices = _marks.get((root, ledger), (0, {}))
+        if time.time() - acquired_at > 5:
+            prices = {}
+    else:
+        acquired_at, prices = time.time(), quotes
     for basket in baskets:
         if basket['status'] not in DONE:
             at = _stamp(acquired_at) if acquired_at and prices else None
@@ -438,23 +448,26 @@ def evaluate_and_manage_baskets(root=None, *, quotes=None, ledger=manual.EQUITY_
 
 
 def _shared_watch_quotes(root):
-    from quant_mcx_options import MCX_LEDGER
+    from quant_mcx_options import MCX_LEDGER, fetch_mcx_market_ltps, mcx_open_quote_keys
 
-    active = []
-    groups = []
-    for ledger in (manual.EQUITY_LEDGER, MCX_LEDGER):
-        if (root / ledger.positions).is_file():
-            groups.append(manual.manual_watch_instruments(root, ledger=ledger))
-        watching = [basket for basket in _read(root, ledger) if basket['status'] == 'ACTIVE']
-        active.extend(watching)
-        groups.append({_key(leg) for basket in watching for leg in basket['legs'].values()})
-    if sum(bool(group) for group in groups) < 2:
+    equity_manual = (manual.manual_watch_instruments(root) if (root / manual.EQUITY_LEDGER.positions).is_file()
+                     else set())
+    equity_baskets = [item for item in _snapshot(root, manual.EQUITY_LEDGER) if item['status'] == 'ACTIVE']
+    equity_legs = {_key(leg) for item in equity_baskets for leg in item['legs'].values()}
+    mcx_positions = (manual.load_manual_positions(root, ledger=MCX_LEDGER)
+                     if (root / MCX_LEDGER.positions).is_file() else [])
+    mcx_baskets = _snapshot(root, MCX_LEDGER)
+    mcx_keys = mcx_open_quote_keys(mcx_positions, mcx_baskets)
+    active_mcx_baskets = [item for item in mcx_baskets if item['status'] == 'ACTIVE']
+    mcx_watched = active_mcx_baskets or any(manual._is_watched(position) for position in mcx_positions)
+    shared_equity = equity_manual and equity_legs
+    if not (mcx_watched or shared_equity or (mcx_keys and (equity_manual or equity_legs))):
         return None
-    keys = set().union(*groups)
-    # Dhan allows one quote request per second. Preserve freshness checks for
-    # LIVE baskets and share the same batch with both engines.
-    return (manual.fetch_market_ltps(keys, fresh_only=True)
-            if any(basket['mode'] == 'LIVE' for basket in active) else manual.fetch_market_ltps(keys))
+    keys = equity_manual | equity_legs | mcx_keys
+    fresh_only = any(item['mode'] == 'LIVE' for item in equity_baskets + active_mcx_baskets)
+    if mcx_keys:
+        return fetch_mcx_market_ltps(keys, fresh_only=fresh_only)
+    return manual.fetch_market_ltps(keys, fresh_only=True) if fresh_only else manual.fetch_market_ltps(keys)
 
 
 def _monitor(root, stop, interval):

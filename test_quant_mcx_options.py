@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event
@@ -9,6 +10,7 @@ from streamlit.testing.v1 import AppTest
 import quant_ce_pe_basket as basket
 import quant_manual_options as manual
 import quant_mcx_options as mcx
+from quant_publication import PublicationBusyError, publication_lock
 
 EXPIRY = '2099-12-03'
 MASTER = """EXCH_ID,INSTRUMENT,SECURITY_ID,UNDERLYING_SYMBOL,SYMBOL_NAME,DISPLAY_NAME,LOT_SIZE,SM_EXPIRY_DATE,STRIKE_PRICE,OPTION_TYPE,PRICE_MULTIPLIER
@@ -47,6 +49,10 @@ class MCXOptionsTests(unittest.TestCase):
         broker = patch('quant_manual_options._request', side_effect=AssertionError('Unexpected Dhan request'))
         self.broker = broker.start()
         self.addCleanup(broker.stop)
+        for name, value in (('_quote_cache', {False: {}, True: {}}), ('_last_ltps', {})):
+            cache = patch.object(mcx, name, value)
+            cache.start()
+            self.addCleanup(cache.stop)
 
     def enter_pair(self, **kwargs):
         return mcx.enter_mcx_ce_pe_basket('CRUDEOIL', EXPIRY, 8000, 8000, lake_root=self.lake,
@@ -85,11 +91,103 @@ class MCXOptionsTests(unittest.TestCase):
     def test_mcx_ltp_segment_refresh_and_fallback(self, refresh, credentials, sleep):
         self.broker.side_effect = [(401, {}), (200, {'data': {'MCX_COMM': {'100': {'last_price': 120.5}}}}),
                                    (None, {'error': 'ConnectionError'})]
-        self.assertEqual(mcx.fetch_mcx_option_ltp(100), 120.5)
-        refresh.assert_called_once_with('client', 'expired')
-        self.assertEqual(self.broker.call_args.args,
-                         ('POST', '/marketfeed/ltp', 'client', 'renewed', {'MCX_COMM': [100]}))
-        self.assertIsNone(mcx.fetch_mcx_option_ltp(100))
+        with patch.object(mcx, 'time') as clock:
+            clock.monotonic.return_value = 10
+            self.assertEqual(mcx.fetch_mcx_option_ltp(100), 120.5)
+            refresh.assert_called_once_with('client', 'expired')
+            self.assertEqual(self.broker.call_args.args,
+                             ('POST', '/marketfeed/ltp', 'client', 'renewed', {'MCX_COMM': [100]}))
+            self.assertEqual(mcx.fetch_mcx_option_ltp('100'), 120.5)
+            self.assertEqual(self.broker.call_count, 2)
+            clock.monotonic.return_value += 1
+            self.assertIsNone(mcx.fetch_mcx_option_ltp(100))
+
+    def test_publication_lock_retries_a_concurrent_mcx_ledger_read(self):
+        mcx.place_mcx_manual_order(self.ce, ltp=120, root=self.root)
+        retrying = Event()
+
+        def backoff(low, high):
+            retrying.set()
+            return .015
+
+        with ThreadPoolExecutor(1) as reader, patch('quant_publication.uniform', side_effect=backoff):
+            with publication_lock(self.root, mcx.MCX_LEDGER.manual_namespace):
+                result = reader.submit(mcx.load_mcx_manual_positions, self.root)
+                self.assertTrue(retrying.wait(2))
+                self.assertFalse(result.done())
+            position, = result.result(timeout=2)
+        self.assertEqual(position['status'], 'OPEN')
+
+    def test_monitor_fragments_skip_busy_publication_frames(self):
+        app = AppTest.from_string(
+            'from quant_ce_pe_basket_ui import _render_monitor\n'
+            'from quant_mcx_options_ui import _basket_monitor, _manual_monitor\n'
+            'from quant_paper_ui import _render_manual_positions\n'
+            f'root = {str(self.root)!r}\n'
+            '_manual_monitor(root, False)\n_basket_monitor(root, False)\n'
+            '_render_manual_positions(root, False)\n_render_monitor(root, False)\n')
+        busy = PublicationBusyError('Publication busy')
+        with patch.object(manual, 'load_manual_positions', side_effect=busy), patch.object(
+                basket, 'load_baskets', side_effect=busy):
+            app.run()
+        self.assertFalse(app.exception)
+        self.assertFalse(app.warning)
+
+    @patch('quant_manual_options._credentials', return_value=('client', 'token'))
+    def test_monitors_share_live_and_last_known_watcher_quotes(self, credentials):
+        mcx.place_mcx_manual_order(self.ce, ltp=120, target_profit=250, root=self.root)
+        mcx.place_mcx_manual_order(self.pe, ltp=140, root=self.root)
+        self.enter_pair()
+        self.broker.side_effect = [
+            (200, {'data': {'MCX_COMM': {'100': {'last_price': 121}, 101: {'last_price': 140}}}}),
+            (200, {'data': {'MCX_COMM': {100: {'last_price': 122}, '101': {'last_price': 141}}}}),
+            (429, {}),
+            (200, {'data': {'MCX_COMM': {'100': {'last_price': 124}, '101': {'last_price': 142}}}}),
+        ]
+        app = AppTest.from_string(
+            'from quant_mcx_options_ui import _basket_monitor, _manual_monitor\n'
+            f'_manual_monitor({str(self.root)!r}, False)\n_basket_monitor({str(self.root)!r}, False)\n')
+
+        def marks(label):
+            self.assertFalse(app.exception)
+            return [metric.value for metric in app.metric if metric.label == label]
+
+        with patch.object(mcx, 'time') as clock:
+            clock.monotonic.return_value = 10
+            app.run()
+            self.assertEqual(marks('Live LTP'), ['₹121.00', '₹140.00'])
+            self.assertEqual(marks('CE Entry vs LTP'), ['₹120.00 → ₹121.00'])
+            self.assertEqual(self.broker.call_count, 1)
+            self.assertEqual(set(self.broker.call_args.args[-1]['MCX_COMM']), {100, 101})
+            self.assertEqual(basket._shared_watch_quotes(self.root), {CE: 121, PE: 140})
+            self.assertEqual(self.broker.call_count, 1)
+
+            clock.monotonic.return_value += 1
+            quotes = basket._shared_watch_quotes(self.root)
+            mcx.evaluate_and_manage_mcx_manual(self.root, quotes=quotes)
+            mcx.evaluate_and_manage_mcx_baskets(self.root, quotes=quotes)
+            app.run()
+            self.assertEqual(marks('Live LTP'), ['₹122.00', '₹141.00'])
+            self.assertEqual(marks('PE Entry vs LTP'), ['₹140.00 → ₹141.00'])
+            self.assertEqual(self.broker.call_count, 2)
+
+            clock.monotonic.return_value += 1
+            quotes = basket._shared_watch_quotes(self.root)
+            self.assertEqual(quotes, {})
+            mcx.evaluate_and_manage_mcx_manual(self.root, quotes=quotes)
+            mcx.evaluate_and_manage_mcx_baskets(self.root, quotes=quotes)
+            app.run()
+            self.assertEqual(marks('Live LTP'), ['₹122.00', '₹141.00'])
+            self.assertEqual(marks('CE Entry vs LTP'), ['₹120.00 → ₹122.00'])
+            self.assertEqual(self.broker.call_count, 3)
+
+            clock.monotonic.return_value += 1
+            quotes = basket._shared_watch_quotes(self.root)
+            closed, unwatched = mcx.evaluate_and_manage_mcx_manual(self.root, quotes=quotes)
+            pair, = mcx.evaluate_and_manage_mcx_baskets(self.root, quotes=quotes)
+            self.assertEqual((closed['status'], closed['exit_reason']), ('CLOSED', 'TARGET_PROFIT_HIT'))
+            self.assertEqual(unwatched['status'], 'OPEN')
+            self.assertEqual((pair['status'], pair['exit_reason']), ('CLOSED', 'TARGET_PROFIT_HIT'))
 
     def test_paper_single_leg_thresholds_and_market_ledgers_are_isolated(self):
         ce = mcx.place_mcx_manual_order(self.ce, ltp=120, target_profit=250, root=self.root)

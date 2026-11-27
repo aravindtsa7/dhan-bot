@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import streamlit as st
 import quant_manual_options as manual
-from quant_publication import PROTOCOL_VERSION, TERMINAL
+from quant_publication import PROTOCOL_VERSION, TERMINAL, PublicationBusyError
 
 HEARTBEAT_SECONDS = 35
 QUOTE_SECONDS = 15
@@ -485,6 +485,7 @@ def _render_manual_positions(root, confirmed):
     try:
         positions = [p for p in manual.load_manual_positions(root)
                      if p['status'] in ('OPEN', 'ENTRY PENDING', 'EXIT PENDING')]
+        events = manual.load_manual_order_history(root)
         keys = [_manual_quote_key(p) for p in positions if p['status'] == 'OPEN' and not manual._is_watched(p)]
         quotes = _manual_quotes(keys)
         cache = st.session_state.get('manual_quote_cache', {})
@@ -495,7 +496,6 @@ def _render_manual_positions(root, confirmed):
                 quotes[key] = saved[1]
         _manual_positions(root, positions, quotes, confirmed)
         with st.expander('Recent manual orders'):
-            events = manual.load_manual_order_history(root)
             if events:
                 columns = {'timestamp': 'Time (IST)', 'symbol': 'Symbol', 'mode': 'Mode', 'side': 'Side',
                            'status': 'Status', 'order_id': 'Order ID', 'http_status': 'HTTP',
@@ -505,6 +505,8 @@ def _render_manual_positions(root, confirmed):
                              hide_index=True, width='stretch')
             else:
                 st.info('No manual orders yet.')
+    except PublicationBusyError:
+        return
     except (OSError, ValueError) as exc:
         st.warning(f'Manual positions unavailable · {exc}')
 

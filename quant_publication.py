@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from random import uniform
 import re
 import shutil
 import time
@@ -27,6 +28,10 @@ TRANSIENT_WINDOWS_REPLACE_ERRORS = frozenset((5, 32, 33))
 
 class PublicationError(OSError):
     """A publication or its recovery failed; the durable journal is evidence."""
+
+
+class PublicationBusyError(PublicationError):
+    """Another owner still holds the namespace lock after a short wait."""
 
 
 def _sha(path):
@@ -137,19 +142,23 @@ def publication_lock(root, namespace):
     base = _base(root, namespace)
     base.mkdir(parents=True, exist_ok=True)
     with (base/'lock').open('a+b') as stream:
-        stream.seek(0, 2)
-        if not stream.tell():
-            stream.write(b'0'); stream.flush()
+        # Windows can lock byte zero of an empty file as well.
         stream.seek(0)
-        try:
-            if os.name == 'nt':
-                import msvcrt
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            raise PublicationError('Publication busy; retry after its owner releases the lock') from exc
+        deadline = time.monotonic() + .5
+        while True:
+            try:
+                if os.name == 'nt':
+                    import msvcrt
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except (PermissionError, BlockingIOError) as exc:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise PublicationBusyError('Publication busy; retry after its owner releases the lock') from exc
+                time.sleep(min(remaining, uniform(.012, .018)))
         try:
             yield
         finally:

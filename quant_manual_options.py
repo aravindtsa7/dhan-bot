@@ -230,11 +230,11 @@ def fetch_market_ltps(instruments, *, fresh_only=False):
                 quotes = body['data'].get(segment)
                 if not isinstance(quotes, dict):
                     continue
-                for sid in map(str, ids):
-                    tick = quotes.get(sid)
+                for sid in ids:
+                    tick = quotes.get(str(sid), quotes.get(sid))
                     price = _price(tick.get('last_price')) if isinstance(tick, dict) else None
                     if price is not None and (not fresh_only or _recent_trade(tick.get('last_trade_time'), now)):
-                        prices[segment, sid] = price
+                        prices[segment, str(sid)] = price
     return prices
 
 

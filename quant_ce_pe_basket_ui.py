@@ -10,6 +10,7 @@ import streamlit as st
 import quant_ce_pe_basket as basket
 import quant_manual_options as manual
 from quant_paper_ui import _manual_quotes, rupees
+from quant_publication import PublicationBusyError
 from quant_run_data import lake_cache_signature
 
 CONFIRM_KEY = 'basket_confirm_live'
@@ -195,6 +196,8 @@ def _render_monitor(root, confirmed):
                 st.dataframe(pd.DataFrame(history), hide_index=True, width='stretch')
             else:
                 st.info('No completed baskets yet.')
+        except PublicationBusyError:
+            return
         except (ValueError, OSError) as exc:
             st.warning(f'Basket ledger unavailable · {exc}')
 
