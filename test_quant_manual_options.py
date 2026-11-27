@@ -2,6 +2,7 @@ import csv
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
@@ -203,18 +204,31 @@ class ManualOptionsTests(unittest.TestCase):
         self.assertEqual(self.post.call_args.kwargs['json']['quantity'], 65)
 
     @patch('quant_manual_options.fetch_market_ltps')
-    def test_ticket_atm_pe_buy_exit_and_live_confirmation(self, quotes):
+    @patch('quant_manual_options.start_manual_monitor')
+    def test_ticket_atm_pe_buy_exit_and_live_confirmation(self, monitor, quotes):
         prices = {('IDX_I', '13'): 24010, ('NSE_FNO', '100'): 100, ('NSE_FNO', '102'): 112}
         quotes.side_effect = lambda keys: {key: prices[key] for key in keys if key in prices}
         app = AppTest.from_string('from quant_paper_ui import render_manual_option_ticket\n'
                                   f'render_manual_option_ticket({str(self.lake)!r})', default_timeout=10).run()
         self.assertFalse(app.exception)
         self.assertEqual(app.selectbox(key='manual_strike_NIFTY_2099-12-01_CE').value, 24000)
+        self.assertEqual(app.number_input(key='manual_target_INR').value, 250.0)
+        self.assertEqual(app.number_input(key='manual_stop_INR').value, 300.0)
+        app.selectbox(key='manual_sl_tp_unit').select('POINTS').run()
+        self.assertEqual(app.number_input(key='manual_target_POINTS').value, 5.0)
+        self.assertEqual(app.number_input(key='manual_stop_POINTS').value, 5.0)
+        self.assertTrue(app.checkbox(key='manual_auto_exit').value)
         app.selectbox(key='manual_option_type').select('PE').run()
         self.assertEqual(app.button(key='manual_buy').label, 'BUY PE')
         app.button(key='manual_buy').click().run()
         self.assertFalse(app.exception)
         position, = manual.load_manual_positions(self.root)
+        self.assertEqual((position['sl_tp_unit'], position['target_profit']), ('POINTS', 5))
+        monitor.assert_called_once_with(self.root)
+        app.number_input(key=f"manual_edit_target_{position['id']}").set_value(7.0)
+        next(button for button in app.button if button.label == 'Update Target / SL').click().run()
+        self.assertEqual(manual.load_manual_positions(self.root)[0]['target_profit'], 7)
+        app.button(key='manual_refresh_ltp').click().run()
         app.button(key=f"manual_exit_{position['id']}").click().run()
         self.assertFalse(app.exception)
         self.assertEqual(manual.load_manual_positions(self.root)[0]['status'], 'CLOSED')
@@ -226,6 +240,130 @@ class ManualOptionsTests(unittest.TestCase):
         app.selectbox(key='manual_mode').select('LIVE').run()
         self.assertFalse(app.checkbox(key='manual_confirm_live').value)
         self.post.assert_not_called()
+
+    @patch('quant_manual_options.fetch_market_ltps')
+    def test_ce_inr_and_pe_points_targets_share_one_quote_batch(self, fetch):
+        pe = manual.resolve_option_contract('NIFTY', '2099-12-01', 24000, 'PE', self.master)
+        ce = manual.place_manual_option_order(self.contract, 2, ltp=120, root=self.root,
+                                              sl_tp_unit='INR', target_profit=250, stop_loss=300)
+        put = manual.place_manual_option_order(pe, ltp=140, root=self.root,
+                                               sl_tp_unit='POINTS', target_profit=5, stop_loss=5)
+        prices = {('NSE_FNO', '100'): 122, ('NSE_FNO', '102'): 145}
+        fetch.return_value = prices
+        closed = manual.evaluate_and_manage_manual_positions(self.root)
+        fetch.assert_called_once_with(set(prices))
+        self.assertEqual([p['id'] for p in closed], [ce['id'], put['id']])
+        self.assertEqual([(p['status'], p['exit_reason'], p['realized_pnl']) for p in closed],
+                         [('CLOSED', 'TARGET_PROFIT_HIT', 260), ('CLOSED', 'TARGET_PROFIT_HIT', 325)])
+        self.assertEqual([row['exit_reason'] for row in manual.load_manual_order_history(self.root) if row['side'] == 'SELL'],
+                         ['TARGET_PROFIT_HIT', 'TARGET_PROFIT_HIT'])
+        self.post.assert_not_called()
+
+    def test_stop_loss_uses_updated_rupee_threshold_and_works_without_target(self):
+        position = manual.place_manual_option_order(self.contract, ltp=120, root=self.root, stop_loss=500)
+        quote = {('NSE_FNO', '100'): 115}
+        self.assertEqual(manual.evaluate_and_manage_manual_positions(self.root, quotes=quote)[0]['status'], 'OPEN')
+        updated = manual.update_manual_position_targets(position['id'], stop_loss=300, root=self.root)
+        self.assertTrue(updated['auto_exit_enabled'])
+        closed, = manual.evaluate_and_manage_manual_positions(self.root, quotes=quote)
+        self.assertEqual((closed['status'], closed['exit_reason'], closed['realized_pnl']),
+                         ('CLOSED', 'STOP_LOSS_HIT', -325))
+
+    def test_breakeven_arms_persistently_and_exits_at_entry(self):
+        manual.place_manual_option_order(self.contract, ltp=120, root=self.root, sl_tp_unit='POINTS',
+                                         target_profit=10, stop_loss=5, trailing_breakeven_trigger=3)
+        key = ('NSE_FNO', '100')
+        before, = manual.evaluate_and_manage_manual_positions(self.root, quotes={key: 122.95})
+        self.assertFalse(before['trailing_breakeven_armed'])
+        armed, = manual.evaluate_and_manage_manual_positions(self.root, quotes={key: 123})
+        self.assertTrue(armed['trailing_breakeven_armed'])
+        self.assertTrue(manual.load_manual_positions(self.root)[0]['trailing_breakeven_armed'])
+        closed, = manual.evaluate_and_manage_manual_positions(self.root, quotes={key: 120})
+        self.assertEqual((closed['status'], closed['exit_reason'], closed['realized_pnl']),
+                         ('CLOSED', 'TRAILING_SL_HIT', 0))
+
+    def test_inr_charge_buffer_uses_net_threshold(self):
+        manual.place_manual_option_order(self.contract, ltp=120, root=self.root, target_profit=250,
+                                         include_charges_buffer=True)
+        key = ('NSE_FNO', '100')
+        opened, = manual.evaluate_and_manage_manual_positions(self.root, quotes={key: 124})
+        self.assertEqual((opened['status'], opened['unrealized_pnl']), ('OPEN', 260))
+        closed, = manual.evaluate_and_manage_manual_positions(self.root, quotes={key: 128})
+        self.assertEqual(closed['exit_reason'], 'TARGET_PROFIT_HIT')
+
+    def test_legacy_position_and_csv_load_without_enabling_automation(self):
+        old = manual.place_manual_option_order(self.contract, ltp=120, root=self.root, target=5, stop_loss=5)
+        alternate = self.lake / 'legacy'
+        alternate.mkdir()
+        legacy = dict(old)
+        for key in ('sl_tp_unit', 'target_profit', 'auto_exit_enabled', 'live_auto_exit_authorized'):
+            legacy.pop(key)
+        (alternate / manual.POSITIONS).write_text(json.dumps([legacy]), encoding='utf-8')
+        (alternate / manual.ORDERS).write_text(','.join(manual.COLUMNS[:-1]) + '\n',
+                                              encoding='utf-8')
+        opened, = manual.evaluate_and_manage_manual_positions(alternate, quotes={('NSE_FNO', '100'): 130})
+        self.assertEqual((opened['status'], opened['sl_tp_unit'], opened['target_profit'], opened['auto_exit_enabled']),
+                         ('OPEN', 'POINTS', 5, False))
+        manual.exit_manual_position(old['id'], ltp=130, root=alternate)
+        self.assertEqual(manual.load_manual_order_history(alternate)[0]['exit_reason'], 'MANUAL_EXIT')
+
+    @patch('quant_manual_options._credentials', return_value=('test-client', 'test-token'))
+    def test_live_auto_exit_posts_once_and_books_actual_broker_fill(self, credentials):
+        self.post.side_effect = [response(200, fill('BUY1', 65, 120)), requests.Timeout()]
+        self.get.side_effect = [
+            response(200, [{'securityId': '100', 'exchangeSegment': 'NSE_FNO',
+                            'productType': 'INTRADAY', 'netQty': 65}]),
+            response(200, fill('SELL1', 65, 124)),
+        ]
+        bought = manual.place_manual_option_order(self.contract, mode='LIVE', live_confirmed=True, root=self.root,
+                                                  target_profit=250, stop_loss=300)
+        pending, = manual.evaluate_and_manage_manual_positions(self.root, quotes={('NSE_FNO', '100'): 125})
+        self.assertEqual((pending['status'], pending['realized_pnl']), ('EXIT PENDING', 0))
+        sell = self.post.call_args.kwargs['json']
+        self.assertEqual(self.post.call_args.args, ('https://api.dhan.co/v2/orders',))
+        self.assertEqual((sell['transactionType'], sell['orderType'], sell['securityId'], sell['quantity']),
+                         ('SELL', 'MARKET', '100', 65))
+        closed, = manual.evaluate_and_manage_manual_positions(self.root, quotes={})
+        self.assertEqual((closed['id'], closed['status'], closed['exit_reason'], closed['realized_pnl']),
+                         (bought['id'], 'CLOSED', 'TARGET_PROFIT_HIT', 260))
+        self.assertTrue(self.get.call_args.args[0].endswith('/orders/external/' + sell['correlationId']))
+        self.assertEqual(self.post.call_count, 2)
+
+    def test_shared_watcher_runs_manual_targets_without_a_page_session(self):
+        from quant_ce_pe_basket import start_basket_monitor, stop_basket_monitor
+        manual.place_manual_option_order(self.contract, ltp=120, root=self.root, target_profit=250)
+        done = Event()
+        evaluate = manual.evaluate_and_manage_manual_positions
+
+        def check(root):
+            result = evaluate(root)
+            if result[0]['status'] == 'CLOSED':
+                done.set()
+            return result
+
+        with patch('quant_manual_options.fetch_market_ltps', return_value={('NSE_FNO', '100'): 124}), \
+                patch('quant_manual_options.evaluate_and_manage_manual_positions', side_effect=check):
+            self.addCleanup(stop_basket_monitor, self.root)
+            thread = manual.start_manual_monitor(self.root, interval=.02)
+            self.assertIs(thread, start_basket_monitor(self.root))
+            self.assertTrue(done.wait(4))
+            self.assertTrue(stop_basket_monitor(self.root))
+        self.assertEqual(manual.load_manual_positions(self.root)[0]['exit_reason'], 'TARGET_PROFIT_HIT')
+
+    @patch('quant_manual_options.fetch_market_ltps')
+    def test_manual_and_basket_share_a_batch_for_overlapping_contracts(self, fetch):
+        import quant_ce_pe_basket as baskets
+
+        ce, pe = ('NSE_FNO', '100'), ('NSE_FNO', '102')
+        baskets.enter_ce_pe_basket('NIFTY', '2099-12-01', 24000, 24000, lake_root=self.lake,
+                                   quotes={ce: 120, pe: 140}, target_profit_inr=5000)
+        manual.place_manual_option_order(self.contract, ltp=120, root=self.root, target_profit=250)
+        fetch.return_value = {ce: 124, pe: 140}
+        quotes = baskets._shared_watch_quotes(self.root)
+        fetch.assert_called_once_with({ce, pe})
+        self.assertEqual(baskets.evaluate_and_manage_baskets(self.root, quotes=quotes)[0]['status'], 'ACTIVE')
+        self.assertEqual(manual.evaluate_and_manage_manual_positions(self.root, quotes=quotes)[0]['status'], 'CLOSED')
+        self.assertEqual(fetch.call_count, 1)
 
 
 if __name__ == '__main__':

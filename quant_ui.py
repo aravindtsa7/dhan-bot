@@ -13,6 +13,7 @@ from quant_lake import ROOT, IST, QuantDataLake
 from quant_paper_ui import render_live_paper_room, render_manual_option_ticket
 from quant_ce_pe_basket import FILE as BASKET_LEDGER, start_basket_monitor
 from quant_ce_pe_basket_ui import render_ce_pe_basket_page
+from quant_manual_options import POSITIONS as MANUAL_LEDGER
 from quant_data_ui import render_data_lake, render_data_quality, checked_label
 from quant_data_quality import read_document, fingerprint, file_fingerprint
 from quant_terminal import (PAGES, INSTRUMENT_LABELS, STRATEGY_LABELS, STRATEGY_NOTES,
@@ -29,7 +30,7 @@ from quant_deployment import render_strategy_deployment
 st.set_page_config(page_title='Indian Market Research Lake', page_icon='📊', layout='wide', initial_sidebar_state='expanded')
 st.markdown('<style>'+Path(__file__).with_name('quant_terminal.css').read_text(encoding='utf-8')+'</style>', unsafe_allow_html=True)
 basket_root = ROOT / 'paper_trades'
-if (basket_root / BASKET_LEDGER).is_file():
+if any((basket_root / ledger).is_file() for ledger in (BASKET_LEDGER, MANUAL_LEDGER)):
     start_basket_monitor(basket_root)
 
 

@@ -13,7 +13,7 @@ from uuid import uuid4
 
 import pandas as pd
 
-from quant_backtester import Config, fees
+from quant_backtester import fees
 from quant_calendar import expiries, regular_session
 from quant_lake import QuantDataLake
 import quant_manual_options as manual
@@ -74,12 +74,6 @@ def _stamp(now):
     return datetime.fromtimestamp(now, manual.IST).isoformat(timespec='seconds')
 
 
-@lru_cache(maxsize=3)
-def _fee_config(underlying):
-    # BANKNIFTY shares NSE option charges and IPFT with NIFTY.
-    return Config(instrument='SENSEX' if underlying == 'SENSEX' else 'NIFTY')
-
-
 def _valuation(basket, prices, at):
     values = {}
     estimated = 0.0
@@ -95,7 +89,7 @@ def _valuation(basket, prices, at):
                 sell_value = sum(order['filled_qty'] * (order.get('fill_price') or 0)
                                  for order in leg['exit_orders'])
                 liquidation = (sell_value + (ltp or 0) * remaining) / bought
-                config = _fee_config(basket['underlying'])
+                config = manual.option_fee_config(basket['underlying'])
                 estimated += fees(config, entry, liquidation, bought, at[:10])['total_cost']
                 exit_count = sum(bool(order['filled_qty']) for order in leg['exit_orders']) + bool(remaining)
                 estimated += max(exit_count - 1, 0) * config.brokerage * (1 + config.gst_rate)
@@ -435,16 +429,43 @@ def evaluate_and_manage_baskets(root=None, *, quotes=None):
                 if basket['status'] not in DONE else basket for basket in baskets]
 
 
+def _shared_watch_quotes(root):
+    keys = manual.manual_watch_instruments(root)
+    if not keys:
+        return None
+    active = [basket for basket in _read(root) if basket['status'] == 'ACTIVE']
+    if not active:
+        return None
+    keys.update(_key(leg) for basket in active for leg in basket['legs'].values())
+    # Dhan allows one quote request per second. Preserve freshness checks for
+    # LIVE baskets and share the same batch with both engines.
+    return (manual.fetch_market_ltps(keys, fresh_only=True)
+            if any(basket['mode'] == 'LIVE' for basket in active) else manual.fetch_market_ltps(keys))
+
+
 def _monitor(root, stop, interval):
     while not stop.is_set():
         started = time.monotonic()
+        quotes = None
+        errors = []
         try:
-            evaluate_and_manage_baskets(root)
-            _monitor_errors.pop(root, None)
+            quotes = _shared_watch_quotes(root)
         except Exception as exc:
+            errors.append(type(exc).__name__)
+        for evaluate in (evaluate_and_manage_baskets, manual.evaluate_and_manage_manual_positions):
+            try:
+                if quotes is None:
+                    evaluate(root)
+                else:
+                    evaluate(root, quotes=quotes)
+            except Exception as exc:
+                errors.append(type(exc).__name__)
+        if errors:
             if root not in _monitor_errors:
-                _log.warning('CE-PE basket monitor failed (%s)', type(exc).__name__)
-            _monitor_errors[root] = f'Basket monitor could not complete a check ({type(exc).__name__}).'
+                _log.warning('Auto-square-off watcher failed (%s)', ', '.join(errors))
+            _monitor_errors[root] = f"Auto-square-off check incomplete ({', '.join(errors)})."
+        else:
+            _monitor_errors.pop(root, None)
         stop.wait(max(0, interval - (time.monotonic() - started)))
 
 
@@ -458,7 +479,7 @@ def start_basket_monitor(root=None, *, interval=POLL_SECONDS):
             return running[0]
         stop = Event()
         thread = Thread(target=_monitor, args=(root, stop, float(interval)),
-                        name='ce-pe-basket-monitor', daemon=True)
+                        name='auto-square-off-monitor', daemon=True)
         _monitors[root] = (thread, stop)
         thread.start()
         return thread
@@ -655,7 +676,7 @@ def _session_backtest(day, spot_close, options, offsets, underlying, expiry_only
         if (price := _option_close(row)) is not None:
             quotes.setdefault((row.minute, row.side), set()).add(price)
     rules = dict(rules, trailing_armed=False)
-    config = _fee_config(underlying)
+    config = manual.option_fee_config(underlying)
     for minute in range(entry + 1, exit_min + 1):
         prices = [quotes.get((minute, side), set()) for side in SIDES]
         time_label = f'{minute // 60:02}:{minute % 60:02}'

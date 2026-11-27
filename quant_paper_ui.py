@@ -290,7 +290,10 @@ def _manual_action(action, *, live=False):
                 status = result['status']
                 order = result['exit_orders'][-1] if result['exit_orders'] else result['entry_order']
                 message = f"{symbol} · {result['mode']} · {status} · {order.get('id') or order['correlation_id']}"
-                notices.append(('success' if status in ('OPEN', 'CLOSED') else 'info', message))
+                if order['status'] in {'REJECTED', 'CANCELLED', 'EXPIRED'}:
+                    notices.append(('warning', f"{message} · Order {order['status']}"))
+                else:
+                    notices.append(('success' if status in ('OPEN', 'CLOSED') else 'info', message))
     except (ValueError, OSError) as exc:
         notices = [('warning', str(exc))]
     st.session_state['manual_notices'] = notices
@@ -310,7 +313,7 @@ def _manual_contract(lake_root, positions):
     strikes = manual.list_option_strikes(underlying, expiry, side, lake_root=lake_root) if expiry else []
     badge, button = st.columns([4, 1], vertical_alignment='center')
     refresh = button.button('🔄 Refresh LTP', key='manual_refresh_ltp', width='stretch')
-    keys = [_manual_quote_key(p) for p in positions]
+    keys = [_manual_quote_key(p) for p in positions if p['status'] == 'OPEN' and not manual._is_watched(p)]
     spot_key = ('IDX_I', str(manual.UNDERLYINGS[underlying][1]))
     if strikes:
         keys.append(spot_key)
@@ -340,25 +343,83 @@ def _manual_contract(lake_root, positions):
 
 
 def _manual_entry(root, mode, side, contract, quotes, confirmed):
-    cols = st.columns(6)
+    cols = st.columns(4)
     lots = cols[0].number_input('Lots', min_value=1, value=1, step=1, key='manual_lots')
     order_type = cols[1].selectbox('Order Type', ['MARKET', 'LIMIT'], key='manual_order_type')
     limit = cols[2].number_input('Limit Price', min_value=0.0, step=.05, format='%.2f',
                                  disabled=order_type != 'LIMIT', key='manual_limit')
     product = cols[3].selectbox('Product', ['INTRADAY', 'MARGIN'], key='manual_product')
-    stop = cols[4].number_input('Stop Loss (pts)', min_value=0.0, step=.05, key='manual_stop',
-                                help='Recorded on the ticket for manual monitoring. Zero leaves it unset.')
-    target = cols[5].number_input('Target (pts)', min_value=0.0, step=.05, key='manual_target',
-                                  help='Recorded on the ticket for manual monitoring. Zero leaves it unset.')
+    units, tp_col, sl_col, trail_col = st.columns([1.3, 1, 1, 1.25])
+    unit = units.selectbox('Target / SL Unit', ('INR', 'POINTS'), key='manual_sl_tp_unit',
+                           format_func={'INR': 'INR (₹ Profit/Loss)', 'POINTS': 'Points'}.get)
+    inr = unit == 'INR'
+    step = 10.0 if inr else .05
+    target = tp_col.number_input('Target Profit', min_value=0.0, step=step, format='%.2f',
+                                 value=250.0 if inr else 5.0, key=f'manual_target_{unit}', help='Zero disables the target.')
+    stop = sl_col.number_input('Stop Loss', min_value=0.0, step=step, format='%.2f',
+                               value=300.0 if inr else 5.0, key=f'manual_stop_{unit}', help='Zero disables the stop.')
+    trail = trail_col.number_input('Breakeven Trigger', min_value=0.0, step=step, format='%.2f',
+                                   key=f'manual_trail_{unit}',
+                                   help='Moves the stop to breakeven at this gain. Zero disables it.')
+    auto_col, charges_col = st.columns(2)
+    auto_exit = auto_col.checkbox('Auto-Square-Off on Target/SL', value=True, key='manual_auto_exit')
+    charges = charges_col.checkbox('Deduct Est. Charges Buffer', key='manual_charges', disabled=not inr,
+                                   help='INR thresholds and breakeven use P&L after estimated round-trip charges.')
     ltp = quotes.get(_manual_quote_key(contract)) if contract else None
     if mode == 'PAPER' and order_type == 'LIMIT':
         st.caption('PAPER limits fill immediately at the limit or a lower available LTP.')
     disabled = (contract is None or (mode == 'LIVE' and not confirmed) or
                 (order_type == 'LIMIT' and not limit) or (mode == 'PAPER' and order_type == 'MARKET' and ltp is None))
     if st.button(f'BUY {side}', type='primary', width='stretch', key='manual_buy', disabled=disabled):
-        _manual_action(lambda: manual.place_manual_option_order(
-            contract, lots, mode=mode, product=product, order_type=order_type, limit_price=limit,
-            stop_loss=stop, target=target, ltp=ltp, live_confirmed=confirmed, root=root), live=mode == 'LIVE')
+        def buy():
+            opened = manual.place_manual_option_order(
+                contract, lots, mode=mode, product=product, order_type=order_type, limit_price=limit,
+                stop_loss=stop, target_profit=target, sl_tp_unit=unit, trailing_breakeven_trigger=trail,
+                auto_exit_enabled=auto_exit, include_charges_buffer=charges and inr,
+                ltp=ltp, live_confirmed=confirmed, root=root)
+            if opened['auto_exit_enabled'] and opened['status'] in ('OPEN', 'ENTRY PENDING'):
+                manual.start_manual_monitor(root)
+            return opened
+
+        _manual_action(buy, live=mode == 'LIVE')
+
+
+def _manual_watch_label(position):
+    if not position['auto_exit_enabled']:
+        return 'Off'
+    if position['status'] != 'OPEN':
+        return position['status'].title()
+    if position.get('auto_exit_reason'):
+        return 'Exit triggered'
+    if not manual._is_watched(position):
+        return 'Inactive'
+    if position.get('trailing_breakeven_armed'):
+        return 'Breakeven armed'
+    return 'Watching' if position['current_ltp'] is not None else 'Waiting for LTP'
+
+
+def _manual_edit_targets(root, position):
+    if position['status'] != 'OPEN' or position.get('auto_exit_reason'):
+        return
+    position_id = position['id']
+    inr = position['sl_tp_unit'] == 'INR'
+    unit = '₹' if inr else 'pts'
+    step = 10.0 if inr else .05
+    with st.form(f'manual_targets_{position_id}', border=False):
+        target_col, stop_col, save_col = st.columns([1, 1, 1], vertical_alignment='bottom')
+        target = target_col.number_input(f'Target ({unit})', min_value=0.0, step=step, format='%.2f',
+                                         value=position['target_profit'] or 0.0, key=f'manual_edit_target_{position_id}')
+        stop = stop_col.number_input(f'Stop Loss ({unit})', min_value=0.0, step=step, format='%.2f',
+                                     value=position.get('stop_loss') or 0.0, key=f'manual_edit_stop_{position_id}')
+        saved = save_col.form_submit_button('Update Target / SL')
+    if saved:
+        try:
+            manual.update_manual_position_targets(position_id, target_profit=target, stop_loss=stop, root=root)
+        except (ValueError, OSError) as exc:
+            st.warning(str(exc))
+        else:
+            st.session_state['manual_notices'] = [('success', f"{position['trading_symbol']} · Target and stop updated")]
+            st.rerun()
 
 
 def _manual_positions(root, positions, quotes, confirmed):
@@ -376,26 +437,29 @@ def _manual_positions(root, positions, quotes, confirmed):
                 st.warning(str(exc))
             else:
                 st.rerun()
-    widths = [2.7, .6, .6, .6, 1, 1, 1.15, 1.2, .75]
-    headers = ('Symbol', 'Side', 'Lots', 'Qty', 'Entry Price', 'Current LTP', 'Unrealized P&L', 'Mode', '')
+    widths = [2.7, .6, .6, .6, .95, .95, 1.15, .8, 1.4, .75]
+    headers = ('Symbol', 'Side', 'Lots', 'Qty', 'Entry Price', 'Live LTP', 'Unrealized P&L (₹)',
+               'Mode', 'Auto-Watch Status', '')
     for cell, label in zip(st.columns(widths), headers):
         cell.caption(label)
     for position in positions:
-        ltp = quotes.get(_manual_quote_key(position))
+        ltp = position['current_ltp'] or quotes.get(_manual_quote_key(position))
         qty, entry = position['quantity'], position['entry_price']
         pnl = (ltp - entry) * qty if ltp is not None and entry is not None and qty else None
         live = position['mode'] == 'LIVE'
         is_open = position['status'] == 'OPEN'
         cells = st.columns(widths, vertical_alignment='center', gap='small')
         values = (position['trading_symbol'], position['side'], f"{qty / position['lot_size']:g}", str(qty),
-                  rupees(entry), rupees(ltp), rupees(pnl), position['mode'])
+                  rupees(entry), rupees(ltp), rupees(pnl), position['mode'], _manual_watch_label(position))
         for cell, value in zip(cells, values):
             cell.text(value)
         details = [position['status']] if not is_open else []
-        if position['stop_loss']:
-            details.append(f"SL {position['stop_loss']:g} pts")
-        if position['target']:
-            details.append(f"Target {position['target']:g} pts")
+        if position.get('auto_exit_reason'):
+            details.append(position['auto_exit_reason'])
+        if position.get('include_charges_buffer'):
+            details.append('Target and stop after estimated charges')
+        if position.get('trailing_breakeven_armed'):
+            details.append('Effective stop at breakeven')
         if details:
             cells[0].caption(' · '.join(details))
         if cells[-1].button('Exit', key=f"manual_exit_{position['id']}",
@@ -403,12 +467,46 @@ def _manual_positions(root, positions, quotes, confirmed):
                             help=f"Exit {position['trading_symbol']}"):
             _manual_action(lambda: manual.exit_manual_position(
                 position['id'], ltp=ltp, live_confirmed=confirmed, root=root), live=live)
+        if error := manual.manual_watch_error(position['id'], root):
+            st.warning(error)
+        _manual_edit_targets(root, position)
     opened = [p for p in positions if p['status'] == 'OPEN']
     has_live = any(p['mode'] == 'LIVE' for p in opened)
     if st.button('Exit All Manual Positions', key='manual_exit_all',
                  disabled=not opened or (has_live and not confirmed)):
+        quotes = dict(quotes)
+        quotes.update({_manual_quote_key(p): p['current_ltp'] for p in opened if p['current_ltp'] is not None})
         _manual_action(lambda: manual.exit_all_manual_positions(
             quotes=quotes, live_confirmed=confirmed, root=root), live=has_live)
+
+
+@st.fragment(run_every='1s')
+def _render_manual_positions(root, confirmed):
+    try:
+        positions = [p for p in manual.load_manual_positions(root)
+                     if p['status'] in ('OPEN', 'ENTRY PENDING', 'EXIT PENDING')]
+        keys = [_manual_quote_key(p) for p in positions if p['status'] == 'OPEN' and not manual._is_watched(p)]
+        quotes = _manual_quotes(keys)
+        cache = st.session_state.get('manual_quote_cache', {})
+        now = time.monotonic()
+        for position in positions:
+            key = _manual_quote_key(position)
+            if key not in quotes and (saved := cache.get(key)) and now - saved[0] < manual.AUTO_RETRY_SECONDS:
+                quotes[key] = saved[1]
+        _manual_positions(root, positions, quotes, confirmed)
+        with st.expander('Recent manual orders'):
+            events = manual.load_manual_order_history(root)
+            if events:
+                columns = {'timestamp': 'Time (IST)', 'symbol': 'Symbol', 'mode': 'Mode', 'side': 'Side',
+                           'status': 'Status', 'order_id': 'Order ID', 'http_status': 'HTTP',
+                           'filled_qty': 'Filled Qty', 'fill_price': 'Fill Price',
+                           'realized_pnl': 'Realized P&L', 'exit_reason': 'Exit Reason'}
+                st.dataframe(pd.DataFrame(events)[list(columns)].rename(columns=columns),
+                             hide_index=True, width='stretch')
+            else:
+                st.info('No manual orders yet.')
+    except (OSError, ValueError) as exc:
+        st.warning(f'Manual positions unavailable · {exc}')
 
 
 def render_manual_option_ticket(lake_root):
@@ -425,20 +523,10 @@ def render_manual_option_ticket(lake_root):
             mode, side, contract, quotes = _manual_contract(lake_root, positions)
             confirmed = False
             if mode == 'LIVE' or any(p['mode'] == 'LIVE' for p in positions):
-                confirmed = st.checkbox('Confirm Live Real-Money Order', key='manual_confirm_live')
+                confirmed = st.checkbox('Confirm Live Real-Money Order', key='manual_confirm_live',
+                                        help='LIVE entry with auto-square-off also authorizes its automatic sell orders.')
             _manual_entry(root, mode, side, contract, quotes, confirmed)
-            _manual_positions(root, positions, quotes, confirmed)
-            with st.expander('Recent manual orders'):
-                events = manual.load_manual_order_history(root)
-                if events:
-                    columns = {'timestamp': 'Time (IST)', 'symbol': 'Symbol', 'mode': 'Mode', 'side': 'Side',
-                               'status': 'Status', 'order_id': 'Order ID', 'http_status': 'HTTP',
-                               'filled_qty': 'Filled Qty',
-                               'fill_price': 'Fill Price', 'realized_pnl': 'Realized P&L'}
-                    st.dataframe(pd.DataFrame(events)[list(columns)].rename(columns=columns),
-                                 hide_index=True, width='stretch')
-                else:
-                    st.info('No manual orders yet.')
+            _render_manual_positions(root, confirmed)
         except (OSError, ValueError) as exc:
             st.warning(f'Manual options unavailable · {exc}')
 
