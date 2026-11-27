@@ -107,7 +107,7 @@ def _json(path, value):
 
 
 def _base(root, namespace):
-    if namespace not in ('lake', 'paper'):
+    if namespace not in ('lake', 'paper', 'manual_options'):
         raise ValueError('Unknown publication namespace')
     return Path(root)/'.publication'/namespace
 
@@ -253,13 +253,14 @@ def recover_publication(root, namespace='lake', *, _locked=False):
     if not journal:
         return journal
     if journal['phase'] in TERMINAL:
-        # Paper readers require the exact joint version. Lake readers already
+        # Trading ledgers require the exact joint version. Lake readers already
         # check manifest/file hashes through their quality/eligibility pipeline;
         # hashing every large partition for every metadata read is unnecessary.
-        if namespace == 'paper':
+        if namespace in ('paper', 'manual_options'):
             field = 'new_sha256' if journal['phase'] == 'COMMITTED' else 'old_sha256'
             if any(_sha(_target(root, entry['path'])) != entry[field] for entry in journal['entries']):
-                raise PublicationError('Paper state/ledger differs from the verified joint publication; refuse overwrite')
+                label = 'Paper state/ledger' if namespace == 'paper' else 'Manual options ledger'
+                raise PublicationError(label + ' differs from the verified joint publication; refuse overwrite')
         return journal
     return _rollback(root, namespace, journal)
 

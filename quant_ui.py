@@ -10,7 +10,7 @@ import streamlit as st
 
 from quant_backtester import OUT, run_backtest, REMOVED_STRATEGIES
 from quant_lake import ROOT, IST, QuantDataLake
-from quant_paper_ui import render_live_paper_room
+from quant_paper_ui import render_live_paper_room, render_manual_option_ticket
 from quant_data_ui import render_data_lake, render_data_quality, checked_label
 from quant_data_quality import read_document, fingerprint, file_fingerprint
 from quant_terminal import (PAGES, INSTRUMENT_LABELS, STRATEGY_LABELS, STRATEGY_NOTES,
@@ -549,6 +549,7 @@ elif page == 'Reports':
             st.info('No saved runs match this search.')
     if selected: render_result(selected, full=True)
 elif page == 'Live Paper Trading':
+    render_manual_option_ticket(ROOT)
     with st.container(border=True, key='paper'):
         paper_root = render_strategy_deployment(ROOT / 'paper_trades', saved_strategy_path(OUT))
         render_live_paper_room(paper_root)

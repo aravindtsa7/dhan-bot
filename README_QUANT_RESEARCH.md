@@ -96,4 +96,6 @@ ROI uses fixed starting capital. Win rate and expectancy use closed legs, not mu
 
 Expiry classification remains `unknown` unless a verified `data_lake/expiry_calendar.csv` is supplied with columns `instrument,date` (ISO dates). It identifies underlying expiry sessions, not the expiry of a particular rolling candle. The calendar must cover the entire requested window; incomplete calendars would mislabel other dates as non-expiry. Re-run after adding it; its hash is part of run identity.
 
-The Streamlit app is local-only on `127.0.0.1:8501`, with no account login or order-placement controls. Tabs provide filters and custom runs, conditional analytics, linked candlestick replay of fixed-strike prices, and raw lake/quality inspection. Plotly figure times are displayed in IST. CSV export is available in the UI; Parquet remains the canonical artifact format.
+The Streamlit app is local-only on `127.0.0.1:8501`. Its research pages provide filters and custom runs, conditional analytics, linked candlestick replay of fixed-strike prices, and raw lake/quality inspection. Plotly figure times are displayed in IST. CSV export is available in the UI, and Parquet remains the canonical artifact format.
+
+The **Manual Option Trading** ticket on **Live Paper Trading** defaults to virtual fills. LIVE buys and exits require the confirmation checkbox and use the configured Dhan account. Use **Refresh LIVE order status** to reconcile pending fills. Stop-loss and target points are recorded for manual monitoring.
