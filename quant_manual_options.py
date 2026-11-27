@@ -1,5 +1,6 @@
 """Exact Dhan option lookup, quotes and a manual order ledger."""
 import csv
+from dataclasses import dataclass
 from datetime import date, datetime
 from functools import lru_cache
 from io import StringIO
@@ -25,6 +26,21 @@ UNDERLYINGS = {'NIFTY': ('NSE_FNO', 13), 'BANKNIFTY': ('NSE_FNO', 25), 'SENSEX':
 TERMINAL = {'TRADED', 'REJECTED', 'CANCELLED', 'EXPIRED'}
 POSITIONS = 'manual_positions.json'
 ORDERS = 'manual_orders.csv'
+
+
+@dataclass(frozen=True)
+class OptionLedger:
+    positions: str
+    orders: str
+    baskets: str
+    manual_namespace: str
+    basket_namespace: str
+    segments: tuple[str, ...]
+
+
+EQUITY_LEDGER = OptionLedger(POSITIONS, ORDERS, 'ce_pe_baskets.json', 'manual_options',
+                            'ce_pe_baskets', ('NSE_FNO', 'BSE_FNO'))
+
 COLUMNS = ('timestamp', 'position_id', 'symbol', 'mode', 'side', 'status', 'order_id',
            'correlation_id', 'filled_qty', 'fill_price', 'realized_pnl', 'method', 'path',
            'http_status', 'request', 'response', 'exit_reason')
@@ -57,15 +73,19 @@ def _integer(value):
     return int(result) if result is not None and result.is_integer() else None
 
 
-def _master(path, lake_root):
+def _master_file(path, lake_root):
     if path is None:
         root = Path(lake_root)
         candidates = (root / 'api-scrip-master.csv', root / 'scrip_master' / 'master.csv',
                       root / 'paper_trades' / 'master.csv')
         path = next((file for file in candidates if file.is_file()), None)
-        if path is None:
-            return ()
-    path = Path(path).resolve()
+    return Path(path).resolve() if path is not None else None
+
+
+def _master(path, lake_root):
+    path = _master_file(path, lake_root)
+    if path is None:
+        return ()
     info = path.stat()
     return _read_master(path, info.st_mtime_ns, info.st_size)
 
@@ -232,9 +252,9 @@ def fetch_option_ltp(security_id, exchange_segment):
     return fetch_market_ltps([key]).get(key)
 
 
-def _read_positions(root):
+def _read_positions(root, ledger=EQUITY_LEDGER):
     try:
-        data = json.loads((root / POSITIONS).read_text(encoding='utf-8'))
+        data = json.loads((root / ledger.positions).read_text(encoding='utf-8'))
     except FileNotFoundError:
         return []
     if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):
@@ -242,9 +262,9 @@ def _read_positions(root):
     return data
 
 
-def _read_orders(root):
+def _read_orders(root, ledger):
     try:
-        with (root / ORDERS).open(encoding='utf-8', newline='') as source:
+        with (root / ledger.orders).open(encoding='utf-8', newline='') as source:
             reader = csv.DictReader(source)
             columns = tuple(reader.fieldnames or ())
             if columns not in (COLUMNS, COLUMNS[:-1]):
@@ -258,15 +278,15 @@ def _read_orders(root):
         return []
 
 
-def _save(root, positions, events):
-    orders = _read_orders(root)
+def _save(root, positions, events, ledger):
+    orders = _read_orders(root, ledger)
     stream = StringIO(newline='')
     writer = csv.DictWriter(stream, fieldnames=COLUMNS)
     writer.writeheader()
     writer.writerows(orders + events)
-    publish_files(root, 'manual_options', {
-        POSITIONS: json.dumps(positions, indent=2, allow_nan=False).encode(),
-        ORDERS: stream.getvalue().encode(),
+    publish_files(root, ledger.manual_namespace, {
+        ledger.positions: json.dumps(positions, indent=2, allow_nan=False).encode(),
+        ledger.orders: stream.getvalue().encode(),
     }, _locked=True)
 
 
@@ -282,33 +302,37 @@ def _event(position, side, order, *, method='', path='', code=None, request=None
                 response=json.dumps(response) if response is not None else '')
 
 
-def _snapshot(root, *, with_orders=True):
-    if not (root / '.publication' / 'manual_options' / 'journal.json').exists() and not (
-            root / POSITIONS).exists() and not (root / ORDERS).exists():
+def _snapshot(root, ledger, *, with_orders=True):
+    if not (root / '.publication' / ledger.manual_namespace / 'journal.json').exists() and not (
+            root / ledger.positions).exists() and not (root / ledger.orders).exists():
         return [], []
-    with publication_lock(root, 'manual_options'):
-        recover_publication(root, 'manual_options', _locked=True)
-        return _read_positions(root), _read_orders(root) if with_orders else []
+    with publication_lock(root, ledger.manual_namespace):
+        recover_publication(root, ledger.manual_namespace, _locked=True)
+        return _read_positions(root, ledger), _read_orders(root, ledger) if with_orders else []
 
 
-def load_manual_positions(root=PAPER_ROOT, *, quotes=None):
+def load_manual_positions(root=PAPER_ROOT, *, quotes=None, ledger=EQUITY_LEDGER):
     root = Path(root).resolve()
-    positions, _ = _snapshot(root, with_orders=False)
-    acquired, marks = _watch_marks.get(root, (0, {}))
+    positions, _ = _snapshot(root, ledger, with_orders=False)
+    acquired, marks = _watch_marks.get((root, ledger), (0, {}))
     if quotes is None:
         quotes = marks if time.monotonic() - acquired <= AUTO_RETRY_SECONDS else {}
     return [_mark(position, quotes) for position in positions]
 
 
-def load_manual_order_history(root=PAPER_ROOT, *, limit=20):
-    _, events = _snapshot(Path(root))
+def load_manual_order_history(root=PAPER_ROOT, *, limit=20, ledger=EQUITY_LEDGER):
+    _, events = _snapshot(Path(root), ledger)
     return list(reversed(events[-limit:]))
+
+
+def pnl_units(position, quantity):
+    return quantity * (position.get('pnl_multiplier', 1) if position['exchange_segment'] == 'MCX_COMM' else 1)
 
 
 def _mark(position, quotes):
     ltp = _price(quotes.get((position['exchange_segment'], position['security_id'])))
     quantity = position['quantity']
-    pnl = None if not quantity or ltp is None else round((ltp - position['entry_price']) * quantity, 2)
+    pnl = None if not quantity or ltp is None else round((ltp - position['entry_price']) * pnl_units(position, quantity), 2)
     return dict(position, current_ltp=ltp, unrealized_pnl=pnl,
                 sl_tp_unit=position.get('sl_tp_unit', 'POINTS'),
                 target_profit=position.get('target_profit', position.get('target')),
@@ -332,7 +356,8 @@ def _fill_status(position):
     sell_value = sum(order['filled_qty'] * (order.get('fill_price') or 0) for order in exit_orders)
     entry_price = entry.get('fill_price')
     position.update(entry_price=entry_price, exit_price=sell_value / sold if sold else None,
-                    quantity=bought - sold, realized_pnl=round(sell_value - sold * (entry_price or 0), 2))
+                    quantity=bought - sold,
+                    realized_pnl=round(pnl_units(position, sell_value - sold * (entry_price or 0)), 2))
     if entry['status'] not in TERMINAL:
         position['status'] = 'ENTRY PENDING'
     elif any(order['status'] not in TERMINAL for order in exit_orders):
@@ -397,7 +422,7 @@ def live_order_path(order):
     return '/orders/' + (order.get('id') or 'external/' + order['correlation_id'])
 
 
-def _submit(root, positions, position, side, quantity, order_type, price, credentials, *, reason=None):
+def _submit(root, positions, position, side, quantity, order_type, price, credentials, ledger, *, reason=None):
     client, token = credentials
     order = new_live_order('manual', quantity)
     payload = live_order_payload(order, position, side, order_type, price, client)
@@ -407,11 +432,11 @@ def _submit(root, positions, position, side, quantity, order_type, price, creden
         order.update(reason=reason, submitted_at=time.time())
         position['exit_orders'].append(order)
     _fill_status(position)
-    _save(root, positions, [_event(position, side, order, method='POST', path='/orders', request=payload)])
+    _save(root, positions, [_event(position, side, order, method='POST', path='/orders', request=payload)], ledger)
     code, body = _request('POST', '/orders', client, token, payload)
     apply_live_submission(order, code, body)
     _fill_status(position)
-    _save(root, positions, [_event(position, side, order, method='POST', path='/orders', code=code, response=body)])
+    _save(root, positions, [_event(position, side, order, method='POST', path='/orders', code=code, response=body)], ledger)
     return dict(position)
 
 
@@ -426,7 +451,8 @@ def _threshold(value, label):
 def place_manual_option_order(contract, lots=1, *, mode='PAPER', order_type='MARKET', limit_price=None,
                               product='INTRADAY', stop_loss=None, target=None, target_profit=None,
                               sl_tp_unit=None, include_charges_buffer=False, trailing_breakeven_trigger=None,
-                              auto_exit_enabled=None, ltp=None, live_confirmed=False, root=PAPER_ROOT):
+                              auto_exit_enabled=None, ltp=None, live_confirmed=False, root=PAPER_ROOT,
+                              ledger=EQUITY_LEDGER):
     lots = _integer(lots)
     lot_size = _integer(contract['lot_size'])
     sid = _integer(contract['security_id'])
@@ -434,8 +460,10 @@ def place_manual_option_order(contract, lots=1, *, mode='PAPER', order_type='MAR
         raise ValueError('Lots, lot size and security ID must be positive integers.')
     if (mode not in ('PAPER', 'LIVE') or order_type not in ('MARKET', 'LIMIT') or
             product not in ('INTRADAY', 'MARGIN') or contract['option_type'] not in ('CE', 'PE') or
-            contract['exchange_segment'] not in ('NSE_FNO', 'BSE_FNO')):
+            contract['exchange_segment'] not in ledger.segments):
         raise ValueError('Invalid manual trading parameters.')
+    if contract['exchange_segment'] == 'MCX_COMM' and not _price(contract.get('pnl_multiplier')):
+        raise ValueError('A verified MCX premium multiplier is required for this contract.')
     expiry = date.fromisoformat(str(contract['expiry'])).isoformat()
     if expiry < _today():
         raise ValueError('The option contract has expired.')
@@ -474,9 +502,9 @@ def place_manual_option_order(contract, lots=1, *, mode='PAPER', order_type='MAR
             raise ValueError('LTP is unavailable. Refresh the quote or enter a PAPER limit price.')
         position['entry_order'] = _filled_order(quantity, fill)
     root = Path(root)
-    with publication_lock(root, 'manual_options'):
-        recover_publication(root, 'manual_options', _locked=True)
-        positions = _read_positions(root)
+    with publication_lock(root, ledger.manual_namespace):
+        recover_publication(root, ledger.manual_namespace, _locked=True)
+        positions = _read_positions(root, ledger)
         if mode == 'LIVE' and any(
                 p.get('client_id') == credentials[0] and p['security_id'] == str(sid)
                 and p['exchange_segment'] == contract['exchange_segment'] and p['product'] == product
@@ -484,13 +512,13 @@ def place_manual_option_order(contract, lots=1, *, mode='PAPER', order_type='MAR
             raise ValueError('Refresh the unresolved LIVE buy for this contract before submitting another.')
         positions.append(position)
         if mode == 'LIVE':
-            return _submit(root, positions, position, 'BUY', quantity, order_type, price, credentials)
+            return _submit(root, positions, position, 'BUY', quantity, order_type, price, credentials, ledger)
         _fill_status(position)
-        _save(root, positions, [_event(position, 'BUY', position['entry_order'])])
+        _save(root, positions, [_event(position, 'BUY', position['entry_order'])], ledger)
         return _mark(position, {(position['exchange_segment'], str(sid)): quote})
 
 
-def _check_broker_quantity(root, position, positions, credentials):
+def _check_broker_quantity(root, position, positions, credentials, ledger):
     client, token = credentials
     if client != position['client_id']:
         raise ValueError('This LIVE position belongs to a different Dhan client ID.')
@@ -505,20 +533,21 @@ def _check_broker_quantity(root, position, positions, credentials):
                     (str(row.get('securityId')), row.get('exchangeSegment'), row.get('productType')) == key)
     tracked = sum(p['quantity'] for p in positions if p.get('client_id') == client and position_key(p) == key)
     from quant_ce_pe_basket import _read as read_baskets
-    tracked += sum(leg['quantity'] for basket in read_baskets(root) if basket.get('client_id') == client
+    tracked += sum(leg['quantity'] for basket in read_baskets(root, ledger) if basket.get('client_id') == client
                    for leg in basket['legs'].values() if position_key(leg) == key)
     if available < tracked:
         raise ValueError('Dhan reports insufficient open quantity for this manual exit.')
 
 
-def exit_manual_position(position_id, *, ltp=None, live_confirmed=False, reason='MANUAL_EXIT', root=PAPER_ROOT):
+def exit_manual_position(position_id, *, ltp=None, live_confirmed=False, reason='MANUAL_EXIT', root=PAPER_ROOT,
+                         ledger=EQUITY_LEDGER):
     root = Path(root)
     if reason not in AUTO_REASONS | {'MANUAL_EXIT'}:
         raise ValueError('Unknown manual exit reason.')
     automated = reason in AUTO_REASONS
-    with publication_lock(root, 'manual_options'):
-        recover_publication(root, 'manual_options', _locked=True)
-        positions = _read_positions(root)
+    with publication_lock(root, ledger.manual_namespace):
+        recover_publication(root, ledger.manual_namespace, _locked=True)
+        positions = _read_positions(root, ledger)
         position = next((p for p in positions if p['id'] == position_id), None)
         if not position or position['status'] != 'OPEN':
             raise ValueError('This manual position is no longer open for exit.')
@@ -530,8 +559,8 @@ def exit_manual_position(position_id, *, ltp=None, live_confirmed=False, reason=
                 raise ValueError('An automatic square-off attempt is pending a retry.')
             consent = position.get('live_auto_exit_authorized', False) if automated else live_confirmed
             credentials = _credentials_for_live(consent)
-            _check_broker_quantity(root, position, positions, credentials)
-            return _submit(root, positions, position, 'SELL', quantity, 'MARKET', 0, credentials, reason=reason)
+            _check_broker_quantity(root, position, positions, credentials, ledger)
+            return _submit(root, positions, position, 'SELL', quantity, 'MARKET', 0, credentials, ledger, reason=reason)
         price = _price(ltp) or fetch_option_ltp(position['security_id'], position['exchange_segment'])
         if price is None:
             raise ValueError('LTP is unavailable for this PAPER exit.')
@@ -539,37 +568,37 @@ def exit_manual_position(position_id, *, ltp=None, live_confirmed=False, reason=
         order['reason'] = reason
         position['exit_orders'].append(order)
         _fill_status(position)
-        _save(root, positions, [_event(position, 'SELL', order)])
+        _save(root, positions, [_event(position, 'SELL', order)], ledger)
         return dict(position)
 
 
-def exit_all_manual_positions(*, quotes=None, live_confirmed=False, root=PAPER_ROOT):
-    positions = [p for p in load_manual_positions(root, quotes=quotes) if p['status'] == 'OPEN']
+def exit_all_manual_positions(*, quotes=None, live_confirmed=False, root=PAPER_ROOT, ledger=EQUITY_LEDGER):
+    positions = [p for p in load_manual_positions(root, quotes=quotes, ledger=ledger) if p['status'] == 'OPEN']
     if any(p['mode'] == 'LIVE' for p in positions) and not live_confirmed:
         raise ValueError('Confirm Live Real-Money Order to exit all manual positions.')
     results = []
     for position in positions:
         try:
             result = exit_manual_position(position['id'], ltp=position['current_ltp'],
-                                          live_confirmed=live_confirmed, root=root)
+                                          live_confirmed=live_confirmed, root=root, ledger=ledger)
         except (OSError, ValueError) as exc:
             result = dict(position, error=str(exc))
         results.append(result)
     return results
 
 
-def refresh_manual_orders(root=PAPER_ROOT, *, auto_only=False):
+def refresh_manual_orders(root=PAPER_ROOT, *, auto_only=False, ledger=EQUITY_LEDGER):
     """Reconcile in-flight LIVE orders, including submissions with unknown outcomes."""
     root = Path(root)
-    positions = load_manual_positions(root)
+    positions = load_manual_positions(root, ledger=ledger)
     if not any(_pending_order_check(p, auto_only) for p in positions):
         return
     client, token = _credentials()
     if not (client and token):
         raise ValueError('Dhan credentials are required to refresh LIVE order status.')
-    with publication_lock(root, 'manual_options'):
-        recover_publication(root, 'manual_options', _locked=True)
-        positions = _read_positions(root)
+    with publication_lock(root, ledger.manual_namespace):
+        recover_publication(root, ledger.manual_namespace, _locked=True)
+        positions = _read_positions(root, ledger)
         events = []
         for position in positions:
             if position.get('client_id') != client or not _pending_order_check(position, auto_only):
@@ -590,7 +619,7 @@ def refresh_manual_orders(root=PAPER_ROOT, *, auto_only=False):
                 if not auto_only or order != before:
                     events.append(_event(position, side, order, method='GET', path=path, code=code, response=body))
         if events:
-            _save(root, positions, events)
+            _save(root, positions, events, ledger)
 
 
 def _pending_order_check(position, auto_only):
@@ -601,15 +630,16 @@ def _pending_order_check(position, auto_only):
 _UNCHANGED = object()
 
 
-def update_manual_position_targets(position_id, *, target_profit=_UNCHANGED, stop_loss=_UNCHANGED, root=PAPER_ROOT):
+def update_manual_position_targets(position_id, *, target_profit=_UNCHANGED, stop_loss=_UNCHANGED, root=PAPER_ROOT,
+                                   ledger=EQUITY_LEDGER):
     """Edit target and stop in the saved unit. Zero or None clears that threshold."""
     root = Path(root)
     changes = {key: _threshold(value, label) for key, value, label in (
         ('target_profit', target_profit, 'Target profit'), ('stop_loss', stop_loss, 'Stop loss'))
         if value is not _UNCHANGED}
-    with publication_lock(root, 'manual_options'):
-        recover_publication(root, 'manual_options', _locked=True)
-        positions = _read_positions(root)
+    with publication_lock(root, ledger.manual_namespace):
+        recover_publication(root, ledger.manual_namespace, _locked=True)
+        positions = _read_positions(root, ledger)
         position = next((p for p in positions if p['id'] == position_id), None)
         if not position or position['status'] != 'OPEN' or position.get('auto_exit_reason'):
             raise ValueError('Targets can only be edited on an open position before square-off starts.')
@@ -617,7 +647,7 @@ def update_manual_position_targets(position_id, *, target_profit=_UNCHANGED, sto
             position.update(changes)
             if 'target' in position and 'target_profit' in changes:
                 position['target'] = changes['target_profit']
-            _save(root, positions, [])
+            _save(root, positions, [], ledger)
         return dict(position)
 
 
@@ -628,15 +658,31 @@ def option_fee_config(underlying):
     return Config(instrument='SENSEX' if underlying == 'SENSEX' else 'NIFTY')
 
 
+def estimate_option_charges(position, entry, exit_price, quantity, day, *, extra_exits=0):
+    config = option_fee_config(position.get('underlying'))
+    if position['exchange_segment'] == 'MCX_COMM':
+        units = pnl_units(position, quantity)
+        buy, sell = entry * units, exit_price * units
+        turnover = buy + sell
+        # MCX F&A/631/2024 on premium turnover, CTT on sale, stamp on purchase.
+        brokerage = 2 * config.brokerage
+        transaction = round(turnover * .000418, 2)
+        sebi = round(turnover * config.sebi_rate, 2)
+        gst = round((brokerage + transaction + sebi) * config.gst_rate, 2)
+        total = brokerage + transaction + sebi + gst + math.floor(sell * .0005 + .5) + math.floor(buy * .00003 + .5)
+    else:
+        from quant_backtester import fees
+        total = fees(config, entry, exit_price, quantity, day)['total_cost']
+    return total + extra_exits * config.brokerage * (1 + config.gst_rate)
+
+
 def _risk_value(position, ltp):
     points = round(ltp - position['entry_price'], 8)
     if position['sl_tp_unit'] == 'POINTS':
         return points
-    mtm = points * position['quantity']
+    mtm = pnl_units(position, points * position['quantity'])
     if position.get('include_charges_buffer'):
-        from quant_backtester import fees
-        config = option_fee_config(position.get('underlying'))
-        mtm -= fees(config, position['entry_price'], ltp, position['quantity'], _today())['total_cost']
+        mtm -= estimate_option_charges(position, position['entry_price'], ltp, position['quantity'], _today())
     return round(mtm, 2)
 
 
@@ -663,8 +709,8 @@ def _is_watched(position):
                                                     ('target_profit', 'stop_loss', 'trailing_breakeven_trigger'))))
 
 
-def manual_watch_instruments(root=PAPER_ROOT):
-    return {(p['exchange_segment'], p['security_id']) for p in load_manual_positions(root) if _is_watched(p)}
+def manual_watch_instruments(root=PAPER_ROOT, *, ledger=EQUITY_LEDGER):
+    return {(p['exchange_segment'], p['security_id']) for p in load_manual_positions(root, ledger=ledger) if _is_watched(p)}
 
 
 def manual_watch_error(position_id, root=PAPER_ROOT):
@@ -681,12 +727,12 @@ def _auto_retry_ready(position, now):
         not attempts or now - attempts[-1].get('submitted_at', 0) >= AUTO_RETRY_SECONDS)
 
 
-def _auto_exit_signals(root, quotes):
+def _auto_exit_signals(root, quotes, ledger):
     signals = []
     now = time.time()
-    with publication_lock(root, 'manual_options'):
-        recover_publication(root, 'manual_options', _locked=True)
-        positions = _read_positions(root)
+    with publication_lock(root, ledger.manual_namespace):
+        recover_publication(root, ledger.manual_namespace, _locked=True)
+        positions = _read_positions(root, ledger)
         changed = False
         for position in positions:
             if not _is_watched(position):
@@ -707,41 +753,42 @@ def _auto_exit_signals(root, quotes):
             elif _auto_retry_ready(position, now) and time.monotonic() >= _retry_after.get(key, 0):
                 signals.append((position['id'], ltp, reason))
         if changed:
-            _save(root, positions, [])
+            _save(root, positions, [], ledger)
     return signals
 
 
-def evaluate_and_manage_manual_positions(root=PAPER_ROOT, *, quotes=None):
+def evaluate_and_manage_manual_positions(root=PAPER_ROOT, *, quotes=None, ledger=EQUITY_LEDGER):
     """Batch-mark watched positions, persist risk signals and reconcile actual LIVE fills."""
     root = Path(root).resolve()
-    positions = load_manual_positions(root)
+    book = root, ledger
+    positions = load_manual_positions(root, ledger=ledger)
     if not positions:
         return []
     pending = [p for p in positions if _pending_order_check(p, True)]
     if not pending:
-        _next_reconcile.pop(root, None)
-    elif time.monotonic() >= _next_reconcile.get(root, 0):
-        _next_reconcile[root] = time.monotonic() + AUTO_RETRY_SECONDS
+        _next_reconcile.pop(book, None)
+    elif time.monotonic() >= _next_reconcile.get(book, 0):
+        _next_reconcile[book] = time.monotonic() + AUTO_RETRY_SECONDS
         try:
-            refresh_manual_orders(root, auto_only=True)
+            refresh_manual_orders(root, auto_only=True, ledger=ledger)
         except (OSError, ValueError) as exc:
             for position in pending:
                 _watch_errors[root, position['id']] = str(exc)
         else:
             for position in pending:
                 _watch_errors.pop((root, position['id']), None)
-        positions = load_manual_positions(root)
+        positions = load_manual_positions(root, ledger=ledger)
     keys = {(p['exchange_segment'], p['security_id']) for p in positions if _is_watched(p)}
     if not keys:
-        _watch_marks.pop(root, None)
-        return load_manual_positions(root)
+        _watch_marks.pop(book, None)
+        return load_manual_positions(root, ledger=ledger)
     if quotes is None:
         quotes = fetch_market_ltps(keys)
-    _watch_marks[root] = (time.monotonic(), quotes)
-    for position_id, ltp, reason in _auto_exit_signals(root, quotes):
+    _watch_marks[book] = (time.monotonic(), quotes)
+    for position_id, ltp, reason in _auto_exit_signals(root, quotes, ledger):
         key = root, position_id
         try:
-            result = exit_manual_position(position_id, ltp=ltp, reason=reason, root=root)
+            result = exit_manual_position(position_id, ltp=ltp, reason=reason, root=root, ledger=ledger)
             if result['status'] == 'OPEN':
                 _watch_errors[key] = 'Dhan did not close the full quantity. The watcher will retry.'
             else:
@@ -750,7 +797,7 @@ def evaluate_and_manage_manual_positions(root=PAPER_ROOT, *, quotes=None):
         except (OSError, ValueError) as exc:
             _watch_errors[key] = str(exc)
             _retry_after[key] = time.monotonic() + AUTO_RETRY_SECONDS
-    return load_manual_positions(root, quotes=quotes)
+    return load_manual_positions(root, quotes=quotes, ledger=ledger)
 
 
 def start_manual_monitor(root=PAPER_ROOT, *, interval=1.0):

@@ -218,17 +218,18 @@ class TerminalUITests(unittest.TestCase):
         self.assertFalse(app.exception,[e.message for e in app.exception])
         self.assertFalse(app.error,[e.value for e in app.error])
 
-    def test_seven_pages_empty_states_and_clean_strategy_choices(self):
+    def test_eight_pages_empty_states_and_clean_strategy_choices(self):
         app=self.app();self.clean(app)
         self.assertEqual(app.radio(key='page').value,'Backtests')
-        self.assertEqual(len(PAGES),7)
-        self.assertEqual(PAGES[-1], 'CE-PE Basket')
+        self.assertEqual(len(PAGES),8)
+        self.assertEqual(PAGES[-2:], ['CE-PE Basket', 'MCX Options'])
         self.assertNotIn('Strategy Builder',PAGES)
         self.assertEqual(app.selectbox(key='bt_strategy').options,list(STRATEGY_LABELS))
         self.assertIn('GOLDM',app.selectbox(key='bt_instrument').options)
         for page in PAGES:
             app.radio(key='page').set_value(page).run();self.clean(app)
-            labels = ['Live / Paper Basket', 'Basket Backtest'] if page == 'CE-PE Basket' else []
+            labels = {'CE-PE Basket': ['Live / Paper Basket', 'Basket Backtest'],
+                      'MCX Options': ['MCX Manual (Single CE / PE)', 'MCX CE-PE Basket']}.get(page, [])
             self.assertEqual([tab.label for tab in app.tabs], labels)
         app.radio(key='page').set_value('Backtests').run()
         app.text_input(key='search').set_value('does-not-exist').run();self.clean(app)

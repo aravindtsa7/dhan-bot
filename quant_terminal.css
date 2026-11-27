@@ -65,7 +65,7 @@ html,body,[class*="css"],.stApp {font-family:Inter,system-ui,-apple-system,Blink
 [data-testid="stVerticalBlockBorderWrapper"]>div {border-color:var(--border)!important;border-radius:9px!important;}
 [data-testid="stVerticalBlockBorderWrapper"]>[data-testid="stVerticalBlock"] {background:var(--card);padding:19px!important;}
 [data-testid="stLayoutWrapper"]>div[style*="border: 1px"] {background:var(--card);border-color:var(--border)!important;border-radius:9px!important;}
-.st-key-coverage,.st-key-quality,.st-key-recent,.st-key-configure,.st-key-results,.st-key-catalog,.st-key-explorer,.st-key-saved,.st-key-search_results,.st-key-audit,.st-key-library,.st-key-paper,.st-key-manual_options,.st-key-basket_builder,.st-key-basket_monitor,.st-key-basket_backtest {background:var(--card);border:1px solid var(--border)!important;border-radius:9px!important;padding:18px!important;}
+.st-key-coverage,.st-key-quality,.st-key-recent,.st-key-configure,.st-key-results,.st-key-catalog,.st-key-explorer,.st-key-saved,.st-key-search_results,.st-key-audit,.st-key-library,.st-key-paper,.st-key-manual_options,.st-key-basket_builder,.st-key-basket_monitor,.st-key-basket_backtest,.st-key-mcx_manual_options,.st-key-mcx_basket_options {background:var(--card);border:1px solid var(--border)!important;border-radius:9px!important;padding:18px!important;}
 .card-heading {display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:9px;}
 .card-heading h3 {font-size:14px;font-weight:600;color:#dbe6f5;padding:0;margin:0;letter-spacing:-.015em;}
 .card-heading>span {font-size:9px;color:#6f829e;white-space:nowrap;}

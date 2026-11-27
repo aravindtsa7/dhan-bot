@@ -4,8 +4,8 @@
 .venv\Scripts\python.exe -m streamlit run quant_ui.py --server.port 8501
 ```
 
-Open <http://127.0.0.1:8501>. The seven pages are Overview, Data Lake,
-Data Quality, Backtests (default), Reports, Live Paper Trading, and CE-PE Basket. Strategy
+Open <http://127.0.0.1:8501>. The eight pages are Overview, Data Lake,
+Data Quality, Backtests (default), Reports, Live Paper Trading, CE-PE Basket, and MCX Options. Strategy
 selection and tuning live directly on Backtests. The compact ticker shows the
 last stored index close/change, with its historical timestamp in the tooltip;
 DhanHQ / Parquet / IST pills identify the infrastructure, not a live quote feed.
@@ -124,6 +124,12 @@ filled entry gets 15 seconds for its other leg before the monitor requests
 cancellation and unwinds the confirmed fills. The local ledger is
 `data_lake/paper_trades/ce_pe_baskets.json`.
 After a Streamlit restart, opening any terminal page resumes the monitor.
+
+**MCX Options** has single-leg and paired CE/PE tickets. Both default to PAPER
+and use the same automatic exit monitor as equity options. The MCX ledgers
+are stored in `data_lake/paper_trades/mcx_manual_positions.json`,
+`mcx_manual_orders.csv`, and `mcx_ce_pe_baskets.json`. Dhan orders use MCX
+contract counts, and rupee P&L uses each commodity's premium multiplier.
 
 ## Research references and offline verification
 
@@ -352,6 +358,6 @@ test also reads existing local paper artifacts without starting a trader.
 
 The regression suite covers threshold boundaries, pre-slippage filtering,
 option sides, percentage futures risk, all exit policies, allocation,
-configuration persistence, empty/error states, all seven pages, and report
+configuration persistence, empty/error states, all eight pages, and report
 selection. The UI smoke check additionally executes bounded NIFTY and CRUDEOIL
 backtests against the local lake in a temporary output directory.

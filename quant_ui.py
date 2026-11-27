@@ -14,6 +14,8 @@ from quant_paper_ui import render_live_paper_room, render_manual_option_ticket
 from quant_ce_pe_basket import FILE as BASKET_LEDGER, start_basket_monitor
 from quant_ce_pe_basket_ui import render_ce_pe_basket_page
 from quant_manual_options import POSITIONS as MANUAL_LEDGER
+from quant_mcx_options import MCX_LEDGER
+from quant_mcx_options_ui import render_mcx_options_page
 from quant_data_ui import render_data_lake, render_data_quality, checked_label
 from quant_data_quality import read_document, fingerprint, file_fingerprint
 from quant_terminal import (PAGES, INSTRUMENT_LABELS, STRATEGY_LABELS, STRATEGY_NOTES,
@@ -30,7 +32,8 @@ from quant_deployment import render_strategy_deployment
 st.set_page_config(page_title='Indian Market Research Lake', page_icon='📊', layout='wide', initial_sidebar_state='expanded')
 st.markdown('<style>'+Path(__file__).with_name('quant_terminal.css').read_text(encoding='utf-8')+'</style>', unsafe_allow_html=True)
 basket_root = ROOT / 'paper_trades'
-if any((basket_root / ledger).is_file() for ledger in (BASKET_LEDGER, MANUAL_LEDGER)):
+if any((basket_root / ledger).is_file() for ledger in
+       (BASKET_LEDGER, MANUAL_LEDGER, MCX_LEDGER.positions, MCX_LEDGER.baskets)):
     start_basket_monitor(basket_root)
 
 
@@ -473,7 +476,7 @@ with st.sidebar:
     html('<div class="brand"><div class="brand-icon">▥</div><div>INDIAN MARKET<br>RESEARCH LAKE</div></div>')
     html('<div class="nav-label">WORKSPACE</div>')
     icons = {'Overview': '◫', 'Data Lake': '▤', 'Data Quality': '◇', 'Backtests': '▥', 'Reports': '▧',
-             'Live Paper Trading': '◉', 'CE-PE Basket': '◈'}
+             'Live Paper Trading': '◉', 'CE-PE Basket': '◈', 'MCX Options': '▦'}
     st.radio('Navigation', PAGES, key='page', format_func=lambda v: f'{icons[v]}   {v}', label_visibility='collapsed')
     html('<div class="sidebar-footer"><span class="positive dot">LOCAL WORKSPACE</span><p>Historical research<br>Asia/Kolkata · IST</p></div>')
 
@@ -491,7 +494,8 @@ titles = {'Overview': ('Workspace Overview', 'Indian markets • Research at a g
           'Backtests': ('Research & Backtest', 'Indian index options • Historical simulation'),
           'Reports': ('Research Reports', 'Saved runs • Trade ledgers & equity'),
           'Live Paper Trading': ('Live Paper Trading', 'Saved strategies • Virtual execution & monitoring'),
-          'CE-PE Basket': ('CE-PE Basket', 'Paired option entry • Combined profit and loss exits')}
+          'CE-PE Basket': ('CE-PE Basket', 'Paired option entry • Combined profit and loss exits'),
+          'MCX Options': ('MCX Options', 'Commodity option tickets • Automatic target and stop exits')}
 title, subtitle = titles[page]
 html(f'<div class="page-heading"><div class="eyebrow">01 / DARK TERMINAL</div><h1>{title}</h1><p>{subtitle}</p></div>')
 
@@ -563,5 +567,7 @@ elif page == 'Live Paper Trading':
         render_live_paper_room(paper_root)
 elif page == 'CE-PE Basket':
     render_ce_pe_basket_page(ROOT)
+elif page == 'MCX Options':
+    render_mcx_options_page(ROOT)
 
 html('<div class="terminal-footer"><span>INDIAN MARKET RESEARCH LAKE</span><span>Historical simulation · Local workspace · IST</span></div>')
