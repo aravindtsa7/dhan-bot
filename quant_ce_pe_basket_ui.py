@@ -81,7 +81,8 @@ def _render_builder(lake_root, root, *, has_live):
                                 key='basket_loss', help='Zero disables the combined stop loss.')
     trail_col, buffer_col = st.columns(2)
     trailing = trail_col.checkbox('Trailing Profit Lock', key='basket_trailing')
-    buffer = buffer_col.checkbox('Deduct Est. Brokerage/Taxes Buffer', key='basket_charges')
+    buffer = buffer_col.checkbox('Deduct Est. Brokerage/Taxes Buffer', key='basket_charges',
+                                 help='Target and trailing profit lock use net MTM. Max stop loss uses gross MTM.')
     trigger = floor = None
     if trailing:
         trigger_col, floor_col = st.columns(2)
@@ -134,6 +135,7 @@ def _render_basket(item, root, confirmed):
         cols[2].metric('Combined Net MTM (₹)', rupees(mtm))
         if item['include_charges_buffer'] and item.get('estimated_charges') is not None:
             cols[2].caption(f"Estimated charge buffer {rupees(item['estimated_charges'])}")
+            cols[2].caption(f"Gross MTM for max loss {rupees(item['gross_mtm'])}")
         target = item['target_profit_inr']
         st.progress(min(1.0, max(0.0, (mtm or 0) / target)),
                     text=f"Target {rupees(target)} · Max loss {rupees(item['max_loss_inr'])}")
@@ -293,7 +295,8 @@ def _render_backtest(lake_root):
                               key='basket_bt_loss', help='Zero disables the combined stop loss.')
         a, b, c = st.columns(3)
         trailing = a.checkbox('Trailing Profit Lock', key='basket_bt_trailing')
-        charges = b.checkbox('Deduct Est. Brokerage/Taxes Buffer', key='basket_bt_charges')
+        charges = b.checkbox('Deduct Est. Brokerage/Taxes Buffer', key='basket_bt_charges',
+                             help='Target and trailing profit lock use net MTM. Max stop loss uses gross MTM.')
         expiry_only = c.checkbox('Expiry Days Only', key='basket_bt_expiry_only')
         trigger = floor = None
         if trailing:

@@ -16,6 +16,7 @@ MCX,OPTFUT,100,CRUDEOIL,CRUDEOIL,CRUDEOIL 03 DEC 8000 CALL,1.0,2099-12-03 23:30:
 MCX,OPTFUT,101,CRUDEOIL,CRUDEOIL,CRUDEOIL 03 DEC 8000 PUT,1,2099-12-03,8000,PE,
 MCX,OPTFUT,102,NATURALGASM,NATGASMINI-03Dec2099-350-PE,,1,2099-12-03,350,PE,
 MCX,OPTFUT,103,GOLDM,GOLDM,GoldM 03 DEC 120000 CALL,1,2099-12-03,120000,CE,
+MCX,OPTFUT,110,GOLDM,GOLDM,GoldM 03 DEC 120000 PUT,1,2099-12-03,120000,PE,
 MCX,OPTFUT,104,COPPER,COPPER-03Dec2099-1100-CE,,1,2099-12-03,1100,CE,
 MCX,OPTFUT,105,NEWCOM,NEWCOM-03Dec2099-120-CE,,1,2099-12-03,120,CE,25
 MCX,OPTFUT,106,OLDCOM,OLDCOM-03Dec2025-120-CE,,1,2025-12-03,120,CE,25
@@ -157,6 +158,39 @@ class MCXOptionsTests(unittest.TestCase):
         closed, = mcx.evaluate_and_manage_mcx_baskets(self.root, quotes={CE: 126, PE: 142})
         self.assertEqual(closed['exit_reason'], 'TARGET_PROFIT_HIT')
         self.assertAlmostEqual(closed['realized_pnl'], 800 - closed['estimated_charges'])
+
+    def test_three_lot_goldm_manual_and_basket_ignore_fee_only_loss(self):
+        gold = mcx.resolve_mcx_option_contract('GOLDM', EXPIRY, 120000, 'CE', self.master)
+        ce, pe = ('MCX_COMM', gold['security_id']), ('MCX_COMM', '110')
+        flat = {ce: 12000, pe: 12000}
+        with patch('quant_manual_options.time.time', return_value=2_000_000_000.0) as clock:
+            mcx.place_mcx_manual_order(gold, 3, ltp=12000, stop_loss=300, include_charges_buffer=True, root=self.root)
+            mcx.enter_mcx_ce_pe_basket('GOLDM', EXPIRY, 120000, 120000, 3, lake_root=self.lake,
+                                      max_loss_inr=300, include_charges_buffer=True, quotes=flat)
+            self.assertGreater(mcx.estimate_mcx_option_charges(gold, 12000, 12000, 3), 300)
+            for age in (0.5, 2.1):
+                clock.return_value = 2_000_000_000.0 + age
+                single, = mcx.evaluate_and_manage_mcx_manual(self.root, quotes=flat)
+                pair, = mcx.evaluate_and_manage_mcx_baskets(self.root, quotes=flat)
+                self.assertEqual((single['status'], single['unrealized_pnl']), ('OPEN', 0))
+                self.assertEqual((pair['status'], pair['gross_mtm']), ('ACTIVE', 0))
+                self.assertLess(pair['net_mtm'], -300)
+            lower = {ce: 11990, pe: 12000}
+            single, = mcx.evaluate_and_manage_mcx_manual(self.root, quotes=lower)
+            pair, = mcx.evaluate_and_manage_mcx_baskets(self.root, quotes=lower)
+            self.assertEqual((single['exit_reason'], single['realized_pnl']), ('STOP_LOSS_HIT', -300))
+            self.assertEqual((pair['exit_reason'], pair['gross_realized_pnl']), ('MAX_LOSS_HIT', -300))
+
+    def test_mcx_brokerage_is_flat_per_executed_order_at_any_lot_count(self):
+        ce = mcx.resolve_mcx_option_contract('GOLDM', EXPIRY, 120000, 'CE', self.master)
+        pe = mcx.resolve_mcx_option_contract('GOLDM', EXPIRY, 120000, 'PE', self.master)
+        for qty, expected in ((1, 47.20), (3, 47.21)):
+            # Three lots add one paisa in premium turnover fees.
+            ce_cost = mcx.estimate_mcx_option_charges(ce, .50, .50, qty)
+            pe_cost = mcx.estimate_mcx_option_charges(pe, .50, .50, qty)
+            self.assertEqual(ce_cost, expected)
+            self.assertAlmostEqual(ce_cost + pe_cost, 2 * expected)
+        self.assertEqual(mcx.estimate_mcx_option_charges(ce, .50, .50, 3, extra_exits=1), 70.81)
 
     @patch('quant_manual_options._credentials', return_value=('client', 'token'))
     def test_live_basket_buys_and_auto_sells_both_legs_concurrently(self, credentials):

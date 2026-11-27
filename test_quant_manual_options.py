@@ -291,6 +291,32 @@ class ManualOptionsTests(unittest.TestCase):
         closed, = manual.evaluate_and_manage_manual_positions(self.root, quotes={key: 128})
         self.assertEqual(closed['exit_reason'], 'TARGET_PROFIT_HIT')
 
+    def test_three_lot_stop_uses_gross_even_when_charges_exceed_stop(self):
+        key = ('NSE_FNO', '100')
+        with patch('quant_manual_options.time.time', return_value=2_000_000_000.0) as clock:
+            position = manual.place_manual_option_order(self.contract, 3, ltp=4000, root=self.root,
+                                                        stop_loss=300, include_charges_buffer=True)
+            self.assertGreater(manual.estimate_option_charges(position, 4000, 4000, 195, '2026-11-27'), 300)
+            clock.return_value += 0.5
+            opened, = manual.evaluate_and_manage_manual_positions(self.root, quotes={key: 4000})
+            self.assertTrue(manual.in_entry_grace(opened, clock.return_value))
+            self.assertEqual((opened['status'], opened['unrealized_pnl']), ('OPEN', 0))
+            opened, = manual.evaluate_and_manage_manual_positions(self.root, quotes={key: 3999})
+            self.assertEqual((opened['status'], opened['unrealized_pnl']), ('OPEN', -195))
+            closed, = manual.evaluate_and_manage_manual_positions(self.root, quotes={key: 3998})
+            self.assertEqual((closed['exit_reason'], closed['realized_pnl']), ('STOP_LOSS_HIT', -390))
+
+    def test_buffered_breakeven_remains_price_driven(self):
+        manual.place_manual_option_order(self.contract, 3, ltp=4000, root=self.root, stop_loss=300,
+                                         trailing_breakeven_trigger=400, include_charges_buffer=True)
+        key = ('NSE_FNO', '100')
+        armed, = manual.evaluate_and_manage_manual_positions(self.root, quotes={key: 4003})
+        self.assertTrue(armed['trailing_breakeven_armed'])
+        opened, = manual.evaluate_and_manage_manual_positions(self.root, quotes={key: 4001})
+        self.assertEqual(opened['status'], 'OPEN')
+        closed, = manual.evaluate_and_manage_manual_positions(self.root, quotes={key: 4000})
+        self.assertEqual((closed['exit_reason'], closed['realized_pnl']), ('TRAILING_SL_HIT', 0))
+
     def test_legacy_position_and_csv_load_without_enabling_automation(self):
         old = manual.place_manual_option_order(self.contract, ltp=120, root=self.root, target=5, stop_loss=5)
         alternate = self.lake / 'legacy'

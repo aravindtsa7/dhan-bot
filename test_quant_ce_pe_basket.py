@@ -38,9 +38,9 @@ class BasketTests(unittest.TestCase):
         self.broker = allowed.start()
         self.addCleanup(allowed.stop)
 
-    def enter(self, **kwargs):
+    def enter(self, *, quotes=ENTRY, **kwargs):
         return basket.enter_ce_pe_basket('NIFTY', '2099-12-03', 24100, 24000, lake_root=self.lake,
-                                        quotes=ENTRY, **kwargs)
+                                        quotes=quotes, **kwargs)
 
     def saved(self):
         return json.loads((self.root / basket.FILE).read_text(encoding='utf-8'))
@@ -77,6 +77,32 @@ class BasketTests(unittest.TestCase):
         self.assertEqual(marked['status'], 'ACTIVE')
         self.assertEqual(marked['gross_mtm'], 650)
         self.assertLess(marked['effective_mtm'], 650)
+
+    def test_three_lot_basket_stops_on_price_loss_even_during_entry_grace(self):
+        with patch('quant_manual_options.time.time', return_value=2_000_000_000.0) as clock:
+            self.enter(lots=3, max_loss_inr=300, include_charges_buffer=True, quotes={PE: 4000, CE: 4000})
+            clock.return_value += 0.5
+            flat, = basket.evaluate_and_manage_baskets(self.root, quotes={PE: 4000, CE: 4000})
+            self.assertEqual((flat['status'], flat['gross_mtm']), ('ACTIVE', 0))
+            self.assertLess(flat['net_mtm'], -300)
+            small_move, = basket.evaluate_and_manage_baskets(self.root, quotes={PE: 3999, CE: 4000})
+            self.assertEqual((small_move['status'], small_move['gross_mtm']), ('ACTIVE', -195))
+            closed, = basket.evaluate_and_manage_baskets(self.root, quotes={PE: 3999, CE: 3999})
+            self.assertEqual((closed['exit_reason'], closed['gross_realized_pnl']), ('MAX_LOSS_HIT', -390))
+
+    def test_basket_trailing_profit_lock_arms_and_exits_on_net_mtm(self):
+        self.enter(target_profit_inr=1000, max_loss_inr=300, include_charges_buffer=True,
+                   trailing_lock_trigger_inr=300, trailing_lock_floor_inr=130)
+        waiting, = basket.evaluate_and_manage_baskets(self.root, quotes={PE: 145, CE: 120})
+        self.assertEqual(waiting['gross_mtm'], 325)
+        self.assertLess(waiting['net_mtm'], 300)
+        self.assertFalse(waiting['trailing_armed'])
+        armed, = basket.evaluate_and_manage_baskets(self.root, quotes={PE: 148, CE: 120})
+        self.assertTrue(armed['trailing_armed'])
+        closed, = basket.evaluate_and_manage_baskets(self.root, quotes={PE: 143, CE: 120})
+        self.assertEqual(closed['exit_reason'], 'TRAILING_LOCK_HIT')
+        self.assertEqual(closed['gross_realized_pnl'], 195)
+        self.assertLessEqual(closed['realized_pnl'], 130)
 
     def test_trailing_lock_persists_after_trigger_and_closes_on_floor(self):
         self.enter(target_profit_inr=1000, trailing_lock_trigger_inr=300, trailing_lock_floor_inr=130)
@@ -368,6 +394,19 @@ class BasketBacktestTests(unittest.TestCase):
         self.assertEqual((first['Exit Reason'], first['Exit Time'], first['Net P&L (₹)']),
                          ('TRAILING_LOCK_HIT', '09:22', 130))
         self.assertEqual(result['summary']['Trailing Lock Hits'], 1)
+
+    def test_historical_max_loss_ignores_charges_at_flat_prices(self):
+        day = self.days[0]
+        stamps = [f'{day} 09:{minute}' for minute in range(20, 24)]
+        self.write('index_spot_1m', 'NIFTY', [dict(timestamp=stamp, close=24000) for stamp in stamps])
+        for side in ('CE', 'PE'):
+            self.write('options_rolling_1m', f'NIFTY_{side}_ATM_WEEK1',
+                       [dict(timestamp=stamp, strike=24000, close=4000, contract_expiry=self.expiry)
+                        for stamp in stamps])
+        result = self.run_backtest(lots=3, max_loss_inr=300, include_charges_buffer=True)
+        trade = result['ledger'].iloc[0]
+        self.assertEqual((trade['Exit Reason'], trade['Exit Time'], trade['Gross P&L (₹)']), ('EOD_EXIT', '09:23', 0))
+        self.assertLess(trade['Net P&L (₹)'], -300)
 
     def test_historical_tab_renders_metrics_and_preserves_paper_ticket(self):
         self.fixture()

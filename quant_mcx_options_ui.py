@@ -100,7 +100,8 @@ def _manual_builder(lake_root, root, mode, confirmed):
                               help='Zero disables the breakeven trigger.')
     a, b = st.columns(2)
     auto = a.checkbox('Auto-Square-Off on Target/SL', value=True, key='mcx_manual_auto')
-    charges = b.checkbox('Deduct Est. Charges Buffer', key='mcx_manual_charges', disabled=not inr)
+    charges = b.checkbox('Deduct Est. Charges Buffer', key='mcx_manual_charges', disabled=not inr,
+                         help='The INR target uses P&L after estimated charges. Stop loss and breakeven use price movement.')
     ltp = quotes.get(key)
     disabled = (not contract or not contract['pnl_multiplier'] or (mode == 'LIVE' and not confirmed)
                 or (order == 'LIMIT' and not price) or (mode == 'PAPER' and order == 'MARKET' and not ltp))
@@ -200,7 +201,8 @@ def _basket_builder(lake_root, root, mode, confirmed):
     product = c.selectbox('Product', ('INTRADAY', 'MARGIN'), key='mcx_basket_product')
     a, b = st.columns(2)
     trailing = a.checkbox('Trailing Profit Lock', key='mcx_basket_trailing')
-    charges = b.checkbox('Deduct Est. Charges Buffer', key='mcx_basket_charges')
+    charges = b.checkbox('Deduct Est. Charges Buffer', key='mcx_basket_charges',
+                         help='Target and trailing profit lock use net MTM. Max stop loss uses gross MTM.')
     trigger = floor = None
     if trailing:
         a, b = st.columns(2)
@@ -239,6 +241,8 @@ def _basket_monitor(root, confirmed):
                 column.caption(leg['trading_symbol'])
             mtm, target = item.get('net_mtm'), item['target_profit_inr']
             c.metric('Combined Net MTM', rupees(mtm))
+            if item['include_charges_buffer'] and item.get('gross_mtm') is not None:
+                c.caption(f"Gross MTM for max loss {rupees(item['gross_mtm'])}")
             st.progress(max(0.0, min(1.0, (mtm or 0) / target)),
                         text=f"Target {rupees(target)} · Max loss {rupees(item['max_loss_inr'])}")
             if item.get('error'):

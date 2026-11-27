@@ -117,8 +117,9 @@ The Stop button requests a clean virtual close on a fresh quote. Logs and accoun
 health appear on the page. No runner starts merely by selecting or saving.
 
 **CE-PE Basket** buys one CE and one PE contract and checks their combined P&L
-every second while the Streamlit process runs. The target, loss limit, and trailing
-lock can use a charge estimate. PAPER fills both legs from one quote batch.
+every second while the Streamlit process runs. The target and trailing profit
+lock can use estimated charges. The loss limit uses gross P&L from price movement.
+PAPER fills both legs from one quote batch.
 LIVE submits both orders concurrently and tracks each broker fill. A partially
 filled entry gets 15 seconds for its other leg before the monitor requests
 cancellation and unwinds the confirmed fills. The local ledger is

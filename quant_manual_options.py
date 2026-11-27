@@ -47,6 +47,7 @@ COLUMNS = ('timestamp', 'position_id', 'symbol', 'mode', 'side', 'status', 'orde
 AUTO_REASONS = {'TARGET_PROFIT_HIT', 'STOP_LOSS_HIT', 'TRAILING_SL_HIT'}
 AUTO_RETRY_SECONDS = 5
 MAX_AUTO_ATTEMPTS = 3
+ENTRY_GRACE_SECONDS = 2.0
 _quote_lock = Lock()
 _auth_lock = Lock()
 _last_quote = -math.inf
@@ -363,6 +364,8 @@ def _fill_status(position):
     elif any(order['status'] not in TERMINAL for order in exit_orders):
         position['status'] = 'EXIT PENDING'
     elif position['quantity']:
+        if not exit_orders and 'entered_at_epoch' not in position:
+            position['entered_at_epoch'] = time.time()
         position['status'] = 'OPEN'
     else:
         position['status'] = 'CLOSED' if bought else entry['status']
@@ -659,45 +662,39 @@ def option_fee_config(underlying):
 
 
 def estimate_option_charges(position, entry, exit_price, quantity, day, *, extra_exits=0):
-    config = option_fee_config(position.get('underlying'))
     if position['exchange_segment'] == 'MCX_COMM':
-        units = pnl_units(position, quantity)
-        buy, sell = entry * units, exit_price * units
-        turnover = buy + sell
-        # MCX F&A/631/2024 on premium turnover, CTT on sale, stamp on purchase.
-        brokerage = 2 * config.brokerage
-        transaction = round(turnover * .000418, 2)
-        sebi = round(turnover * config.sebi_rate, 2)
-        gst = round((brokerage + transaction + sebi) * config.gst_rate, 2)
-        total = brokerage + transaction + sebi + gst + math.floor(sell * .0005 + .5) + math.floor(buy * .00003 + .5)
-    else:
-        from quant_backtester import fees
-        total = fees(config, entry, exit_price, quantity, day)['total_cost']
+        from quant_mcx_options import estimate_mcx_option_charges
+        return estimate_mcx_option_charges(position, entry, exit_price, quantity, extra_exits=extra_exits)
+    from quant_backtester import fees
+    config = option_fee_config(position.get('underlying'))
+    total = fees(config, entry, exit_price, quantity, day)['total_cost']
     return total + extra_exits * config.brokerage * (1 + config.gst_rate)
 
 
-def _risk_value(position, ltp):
-    points = round(ltp - position['entry_price'], 8)
-    if position['sl_tp_unit'] == 'POINTS':
-        return points
-    mtm = pnl_units(position, points * position['quantity'])
-    if position.get('include_charges_buffer'):
-        mtm -= estimate_option_charges(position, position['entry_price'], ltp, position['quantity'], _today())
-    return round(mtm, 2)
+def in_entry_grace(position, now):
+    entered = position.get('entered_at_epoch')
+    return entered is not None and 0 <= now - entered < ENTRY_GRACE_SECONDS
 
 
-def _risk_signal(position, ltp):
-    value = _risk_value(position, ltp)
+def _risk_signal(position, ltp, now):
+    entry = position['entry_price']
+    points = round(ltp - entry, 8)
+    quantity = position['quantity']
+    inr = position['sl_tp_unit'] == 'INR'
+    gross = round(pnl_units(position, points * quantity), 2) if inr else points
     target = position.get('target_profit')
     stop = position.get('stop_loss')
     trigger = position.get('trailing_breakeven_trigger')
-    if target is not None and value >= target:
-        return 'TARGET_PROFIT_HIT'
+    if target is not None and gross >= target:
+        charges = (estimate_option_charges(position, entry, ltp, quantity, _today())
+                   if inr and position.get('include_charges_buffer') else 0.0)
+        if round(gross - charges, 2 if inr else 8) >= target:
+            return 'TARGET_PROFIT_HIT'
     if position.get('trailing_breakeven_armed'):
-        return 'TRAILING_SL_HIT' if value <= 0 else None
-    if stop is not None and value <= -stop:
+        return 'TRAILING_SL_HIT' if gross <= 0 else None
+    if stop is not None and gross <= -stop and not (ltp == entry and in_entry_grace(position, now)):
         return 'STOP_LOSS_HIT'
-    if trigger is not None and value >= trigger:
+    if trigger is not None and gross >= trigger:
         position['trailing_breakeven_armed'] = True
     return None
 
@@ -741,7 +738,7 @@ def _auto_exit_signals(root, quotes, ledger):
             reason = position.get('auto_exit_reason')
             if not reason and ltp is not None:
                 armed = position.get('trailing_breakeven_armed')
-                reason = _risk_signal(position, ltp)
+                reason = _risk_signal(position, ltp, now)
                 if reason:
                     position['auto_exit_reason'] = reason
                 changed |= bool(reason) or armed != position.get('trailing_breakeven_armed')

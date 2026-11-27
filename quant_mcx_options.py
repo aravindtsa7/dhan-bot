@@ -1,5 +1,6 @@
 """Commodity option contracts and MCX execution ledgers."""
 from functools import lru_cache
+import math
 
 import pandas as pd
 
@@ -18,6 +19,22 @@ PREMIUM_MULTIPLIERS = {
     'GOLD': 100, 'GOLDM': 10, 'SILVER': 30, 'SILVERM': 5, 'COPPER': 2500, 'ZINC': 5000,
 }
 ALIASES = {'NATURALGASM': 'NATGASMINI', 'NATURALGASMINI': 'NATGASMINI'}
+BROKERAGE_PER_ORDER = 20.0
+
+
+def estimate_mcx_option_charges(contract, entry, exit_price, quantity, *, extra_exits=0):
+    """Estimate a premium round trip. Contract count scales turnover-based charges."""
+    units = manual.pnl_units(contract, quantity)
+    buy, sell = entry * units, exit_price * units
+    turnover = buy + sell
+    brokerage = (2 + extra_exits) * BROKERAGE_PER_ORDER
+    # MCX F&A/631/2024 on premium turnover, CTT on sale, stamp duty on purchase.
+    exchange = round(turnover * .000418, 2)
+    sebi = round(turnover * .000001, 2)
+    gst = round((brokerage + exchange + sebi) * .18, 2)
+    ctt = math.floor(sell * .0005 + .5)
+    stamp = math.floor(buy * .00003 + .5)
+    return round(brokerage + exchange + sebi + gst + ctt + stamp, 2)
 
 
 def _underlying(value):

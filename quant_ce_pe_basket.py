@@ -379,17 +379,17 @@ def close_basket(basket_id, reason='MANUAL_EXIT', *, root=None, quotes=None, liv
         return basket
 
 
-def _reason(basket, mtm):
-    if mtm is None:
+def _reason(basket, *, gross_mtm, net_mtm, flat_during_grace=False):
+    if gross_mtm is None or net_mtm is None:
         return None
-    if mtm >= basket['target_profit_inr']:
+    if net_mtm >= basket['target_profit_inr']:
         return 'TARGET_PROFIT_HIT'
-    if basket['max_loss_inr'] > 0 and mtm <= -basket['max_loss_inr']:
+    if basket['max_loss_inr'] > 0 and gross_mtm <= -basket['max_loss_inr'] and not flat_during_grace:
         return 'MAX_LOSS_HIT'
-    if basket['trailing_armed'] and mtm <= basket['trailing_lock_floor_inr']:
+    if basket['trailing_armed'] and net_mtm <= basket['trailing_lock_floor_inr']:
         return 'TRAILING_LOCK_HIT'
     trigger = basket['trailing_lock_trigger_inr']
-    if trigger is not None and mtm >= trigger:
+    if trigger is not None and net_mtm >= trigger:
         basket['trailing_armed'] = True
     return None
 
@@ -423,7 +423,10 @@ def evaluate_and_manage_baskets(root=None, *, quotes=None, ledger=manual.EQUITY_
                         _live_exit(root, baskets, basket, credentials, now, ledger)
                 elif basket['status'] == 'ACTIVE':
                     valuation = _valuation(basket, prices, _stamp(now))
-                    reason = _reason(basket, valuation['effective_mtm'])
+                    flat = all(prices[side] == leg['entry_price'] for side, leg in basket['legs'].items())
+                    in_grace = flat and any(manual.in_entry_grace(leg, now) for leg in basket['legs'].values())
+                    reason = _reason(basket, gross_mtm=valuation['gross_mtm'], net_mtm=valuation['net_mtm'],
+                                     flat_during_grace=in_grace)
                     if reason:
                         _close(root, baskets, basket, prices, reason, now, ledger)
             except (OSError, ValueError) as exc:
@@ -706,7 +709,7 @@ def _session_backtest(day, spot_close, options, offsets, underlying, expiry_only
         charges = (round(sum(fees(config, entry_prices[side], exits[side], qty, day)['total_cost']
                              for side in SIDES), 2) if charge_buffer else 0.0)
         net = round(gross - charges, 2)
-        reason = _reason(rules, net)
+        reason = _reason(rules, gross_mtm=gross, net_mtm=net)
         if reason or minute == exit_min:
             return (day, strikes['CE'], strikes['PE'], entry_prices['CE'], exits['CE'], entry_prices['PE'],
                     exits['PE'], time_label, reason or 'EOD_EXIT', net, gross, charges, qty)

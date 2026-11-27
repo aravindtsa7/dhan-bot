@@ -364,7 +364,7 @@ def _manual_entry(root, mode, side, contract, quotes, confirmed):
     auto_col, charges_col = st.columns(2)
     auto_exit = auto_col.checkbox('Auto-Square-Off on Target/SL', value=True, key='manual_auto_exit')
     charges = charges_col.checkbox('Deduct Est. Charges Buffer', key='manual_charges', disabled=not inr,
-                                   help='INR thresholds and breakeven use P&L after estimated round-trip charges.')
+                                   help='The INR target uses P&L after estimated charges. Stop loss and breakeven use price movement.')
     ltp = quotes.get(_manual_quote_key(contract)) if contract else None
     if mode == 'PAPER' and order_type == 'LIMIT':
         st.caption('PAPER limits fill immediately at the limit or a lower available LTP.')
@@ -457,7 +457,7 @@ def _manual_positions(root, positions, quotes, confirmed):
         if position.get('auto_exit_reason'):
             details.append(position['auto_exit_reason'])
         if position.get('include_charges_buffer'):
-            details.append('Target and stop after estimated charges')
+            details.append('Target after estimated charges')
         if position.get('trailing_breakeven_armed'):
             details.append('Effective stop at breakeven')
         if details:
