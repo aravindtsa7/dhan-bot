@@ -308,7 +308,7 @@ class BasketBacktestTests(unittest.TestCase):
                                 start=self.days[0], end='2026-11-25', path=path.relative_to(self.lake).as_posix())
         (self.lake / 'ingestion_manifest.json').write_text(json.dumps({'chunks': self.chunks}), encoding='utf-8')
 
-    def fixture(self, *, gap=False, underlying='NIFTY', cycle='WEEK', lot_size=None):
+    def fixture(self, *, gap_minutes=0, underlying='NIFTY', cycle='WEEK', lot_size=None):
         rows = {side: [] for side in ('CE', 'PE')}
         neighbor = {side: [] for side in rows}
         spot = []
@@ -326,16 +326,16 @@ class BasketBacktestTests(unittest.TestCase):
                     if day_index == 0 and minute == 1:
                         rows[side].append(dict(candle, strike=24100, close=999))
                         neighbor[side].append(candle)
-                    elif not (gap and day_index == 2 and side == 'PE' and minute == 1):
+                    elif not (day_index == 2 and side == 'PE' and 1 <= minute <= gap_minutes):
                         rows[side].append(candle)
         self.write('index_spot_1m', underlying, spot)
         for side in rows:
             self.write('options_rolling_1m', f'{underlying}_{side}_ATM_{cycle}1', rows[side])
             self.write('options_rolling_1m', f'{underlying}_{side}_ATM-1_{cycle}1', neighbor[side])
 
-    def run_backtest(self, underlying='NIFTY', **kwargs):
+    def run_backtest(self, underlying='NIFTY', *, exit_time='09:23', **kwargs):
         return basket.backtest_ce_pe_basket(underlying, self.days[0], self.days[-1],
-                                           exit_time='09:23', lake_root=self.lake, **kwargs)
+                                           exit_time=exit_time, lake_root=self.lake, **kwargs)
 
     def test_multisession_target_stop_and_eod_use_frozen_strikes_and_exact_minutes(self):
         self.fixture()
@@ -356,12 +356,74 @@ class BasketBacktestTests(unittest.TestCase):
         self.assertEqual(basket.basket_backtest_coverage('NIFTY', lake_root=self.lake)[:2],
                          (pd.Timestamp(self.days[0]).date(), pd.Timestamp(self.days[-1]).date()))
 
-    def test_missing_minute_is_reported_instead_of_filling_at_a_later_bar(self):
-        self.fixture(gap=True)
+    def test_duplicate_quotes_choose_nearest_paired_expiry_then_highest_volume(self):
+        day = self.days[0]
+        later_expiry = '2026-11-30'
+        self.write('index_spot_1m', 'NIFTY', [dict(timestamp=f'{day} 09:21', close=24000)])
+
+        def quote(minute, close, volume, expiry=self.expiry):
+            return dict(timestamp=f'{day} 09:{minute}', strike=24000, close=close,
+                        contract_expiry=expiry, volume=volume)
+
+        self.write('options_rolling_1m', 'NIFTY_CE_ATM_WEEK1', [
+            quote(20, 120, 100), quote(20, 150, 1), quote(20, 200, 1000, later_expiry),
+            quote(21, 122, 10), quote(21, 124, 20), quote(21, 250, 1000, later_expiry),
+        ])
+        self.write('options_rolling_1m', 'NIFTY_PE_ATM_WEEK1', [
+            quote(20, 140, 50), quote(20, 220, 1000, later_expiry), quote(21, 141, 100),
+        ])
+        self.write('options_rolling_1m', 'NIFTY_CE_ATM-1_WEEK1', [quote(21, 126, 55)])
+        result = self.run_backtest(exit_time='09:21')
+        trade = result['ledger'].iloc[0]
+        self.assertEqual(trade[['CE Entry', 'PE Entry', 'CE Exit', 'PE Exit', 'Exit Reason']].tolist(),
+                         [120, 140, 126, 141, 'EOD_EXIT'])
+        self.assertTrue(result['skipped'].empty)
+
+    def test_one_to_three_missing_minutes_carry_forward_the_last_leg_quote(self):
+        for gap in (1, 2, 3):
+            with self.subTest(gap=gap):
+                self.fixture(gap_minutes=gap)
+                exit_time = f'09:{20 + gap}'
+                result = self.run_backtest(exit_time=exit_time)
+                trade = result['ledger'].iloc[-1]
+                self.assertEqual(trade[['Exit Time', 'Exit Reason', 'CE Exit', 'PE Exit']].tolist(),
+                                 [exit_time, 'EOD_EXIT', 121 if gap < 3 else 122, 140])
+                self.assertTrue(result['skipped'].empty)
+                if gap < 3:
+                    recovered = self.run_backtest()['ledger'].iloc[-1]
+                    self.assertEqual(recovered[['Exit Time', 'PE Exit']].tolist(), ['09:23', 141])
+
+    def test_window_roll_exits_both_legs_at_the_last_observed_pair(self):
+        day = self.days[0]
+        stamps = [f'{day} 09:{minute}' for minute in range(20, 28)]
+        self.write('index_spot_1m', 'NIFTY', [dict(timestamp=stamp, close=24000) for stamp in stamps])
+        for side, prices in (('CE', [120, 122, 200, 201, 202, 203, 205, 210]),
+                             ('PE', [140, 141, 143, 144, 145, 146, 147, 148])):
+            self.write('options_rolling_1m', f'NIFTY_{side}_ATM_WEEK1', [
+                dict(timestamp=stamp, close=price, contract_expiry=self.expiry,
+                     strike=24100 if side == 'CE' and 2 <= index <= 5 else 24000)
+                for index, (stamp, price) in enumerate(zip(stamps, prices))
+            ])
+        result = self.run_backtest(exit_time='09:27', target_profit_inr=5000)
+        trade = result['ledger'].iloc[0]
+        self.assertEqual(trade[['Exit Time', 'Exit Reason', 'CE Exit', 'PE Exit', 'Gross P&L (₹)']].tolist(),
+                         ['09:21', 'WINDOW_ROLL_EXIT', 122, 141, 195])
+        self.assertEqual(result['summary']['Window Roll Exits'], 1)
+        self.assertTrue(result['skipped'].empty)
+
+    def test_missing_entry_pair_still_skips_without_using_later_quotes(self):
+        day, empty_day = self.days[:2]
+        self.write('index_spot_1m', 'NIFTY', [dict(timestamp=f'{date} 09:20', close=24000)
+                                             for date in (day, empty_day)])
+        for side, minutes in (('CE', (20, 21)), ('PE', (21,))):
+            self.write('options_rolling_1m', f'NIFTY_{side}_ATM_WEEK1', [
+                dict(timestamp=f'{day} 09:{minute}', strike=24000, close=120, contract_expiry=self.expiry)
+                for minute in minutes
+            ])
         result = self.run_backtest()
-        self.assertEqual(result['summary']['Total Sessions'], 2)
-        self.assertEqual(result['skipped'].iloc[0].to_dict(),
-                         {'Date': self.days[-1], 'Reason': 'Missing or conflicting fixed-strike quote at 09:21'})
+        self.assertTrue(result['ledger'].empty)
+        self.assertEqual(result['skipped'].to_dict('records'), [{'Date': day, 'Reason': 'Missing entry quote'},
+                                                               {'Date': empty_day, 'Reason': 'No option candles'}])
 
     def test_wider_offsets_use_their_own_stored_entry_strikes(self):
         self.fixture()
@@ -417,11 +479,14 @@ class BasketBacktestTests(unittest.TestCase):
         self.assertFalse(app.exception)
         self.assertEqual([tab.label for tab in app.tabs], ['Live / Paper Basket', 'Basket Backtest'])
         self.assertEqual(app.date_input(key='basket_bt_end_NIFTY').value, pd.Timestamp(self.days[-1]).date())
-        app.time_input(key='basket_bt_exit').set_value(datetime.strptime('09:23', '%H:%M').time()).run()
+        app.time_input(key='basket_bt_exit').set_value(datetime.strptime('09:27', '%H:%M').time()).run()
         app.button(key='basket_bt_run').click().run()
         self.assertFalse(app.exception)
-        self.assertEqual({metric.label: metric.value for metric in app.metric}['Total Sessions'], '3')
+        metrics = {metric.label: metric.value for metric in app.metric}
+        self.assertEqual(metrics['Total Sessions'], '3')
+        self.assertEqual(metrics['Window Roll Exits'], '1')
         self.assertEqual(len(app.dataframe), 1)
+        self.assertIn('WINDOW_ROLL_EXIT', app.dataframe[0].value['Exit Reason'].tolist())
         app.session_state['basket_tabs'] = 'Live / Paper Basket'
         app.run()
         self.assertFalse(app.exception)

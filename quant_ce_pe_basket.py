@@ -546,6 +546,7 @@ def basket_monitor_status(root=None):
 _LEDGER_COLUMNS = ('Date', 'CE Strike', 'PE Strike', 'CE Entry', 'CE Exit', 'PE Entry', 'PE Exit',
                    'Exit Time', 'Exit Reason', 'Net P&L (₹)', 'Gross P&L (₹)', 'Est. Charges (₹)', 'Qty per Leg')
 _FRONT_STREAM = re.compile(r'(CE|PE)_(ATM(?:[+-][1-9][0-9]*)?)_(WEEK|MONTH)1')
+_MAX_MISSING_MINUTES = 3
 
 
 def _historical_sources(lake, underlying):
@@ -608,11 +609,12 @@ def _history_inputs(underlying, start, end, entry, exit_min, lake_root):
         spot = lake.query(underlying, start, end, dataset=spot_records[0]['dataset'])
         data = []
         for (side, offset), group in streams.items():
-            frame = lake.query(group[0]['instrument'], start, end, dataset='options_rolling_1m')
+            frame = lake.query(group[0]['instrument'], start, end, dataset='options_rolling_1m',
+                               allow_duplicate_timestamps=True)
             if frame.empty:
                 continue
             minute = frame.timestamp.dt.hour * 60 + frame.timestamp.dt.minute
-            fields = ['timestamp', 'strike', 'close', 'contract_expiry', 'lot_size', 'candle_source']
+            fields = ['timestamp', 'strike', 'close', 'volume', 'contract_expiry', 'lot_size', 'candle_source']
             frame = frame.reindex(columns=fields).loc[minute.between(entry, exit_min)].copy()
             frame['side'], frame['offset'], frame['minute'] = side, offset, minute
             frame['date'] = frame.timestamp.dt.strftime('%Y-%m-%d')
@@ -673,57 +675,85 @@ def _option_close(row):
     return manual._price(row.close)
 
 
-def _session_backtest(day, spot_close, options, offsets, underlying, expiry_only,
+def _recorded_expiry(row):
+    return None if pd.isna(row.contract_expiry) else str(pd.Timestamp(row.contract_expiry).date())
+
+
+def _entry_quotes(rows, day, minute, offsets):
+    entries = {}
+    for row in rows:
+        if row.minute != minute or (row.side, row.offset) not in offsets:
+            continue
+        price, strike = _option_close(row), manual._price(row.strike)
+        expiry = _recorded_expiry(row)
+        if price is None or strike is None or (expiry and expiry < day):
+            continue
+        key = expiry, row.side
+        priority = (manual._price(row.volume) or 0, price, strike, manual._integer(row.lot_size) or 0)
+        if key not in entries or priority > entries[key][0]:
+            entries[key] = priority, row
+    return entries
+
+
+def _session_backtest(day, options, offsets, underlying, expiry_only,
                       inferred_expiry, entry, exit_min, lots, rules, charge_buffer):
     if options is None:
         return None if expiry_only and inferred_expiry and inferred_expiry != day else 'No option candles'
     rows = list(options.itertuples(index=False))
-    entries = [row for row in rows if row.minute == entry and (row.side, row.offset) in offsets]
-    recorded = {str(pd.Timestamp(row.contract_expiry).date()) for row in entries if not pd.isna(row.contract_expiry)}
-    expiry = next(iter(recorded)) if len(recorded) == 1 else inferred_expiry
-    if expiry_only:
-        if expiry is None:
-            return 'Expiry date unavailable'
-        if expiry != day:
-            return None
-    if len(recorded) > 1 or (recorded and any(pd.isna(row.contract_expiry) for row in entries)) or (expiry and expiry < day):
-        return 'Entry legs disagree on expiry or are expired'
-    if manual._price(spot_close) is None:
-        return 'Missing entry-minute spot candle'
-    legs = {row.side: row for row in entries
-            if _option_close(row) is not None and manual._price(row.strike) is not None}
-    if len(entries) != 2 or set(legs) != set(SIDES):
-        return 'Missing valid entry candle for either selected offset'
-    qty = _historical_qty(underlying, expiry, entries, lots)
+    entries = _entry_quotes(rows, day, entry, offsets)
+    paired = {expiry for expiry, side in entries if side == 'CE' and (expiry, 'PE') in entries}
+    recorded = min((expiry for expiry in paired if expiry is not None), default=None)
+    expiry = recorded or inferred_expiry
+    if not paired:
+        expiry = min((expiry for expiry, _ in entries if expiry is not None), default=expiry)
+    if expiry_only and expiry and expiry != day:
+        return None
+    if not paired or (expiry_only and expiry is None):
+        return 'Missing entry quote'
+    legs = {side: entries[recorded, side][1] for side in SIDES}
+    qty = _historical_qty(underlying, expiry, legs.values(), lots)
     if qty is None:
-        return 'Lot size unavailable or inconsistent'
+        return 'Missing entry quote (lot size unavailable or inconsistent)'
 
     entry_prices = {side: _option_close(leg) for side, leg in legs.items()}
-    strikes = {side: leg.strike for side, leg in legs.items()}
+    strikes = {side: manual._price(leg.strike) for side, leg in legs.items()}
     quotes = {}
     for row in rows:
-        if row.minute <= entry or row.strike != strikes[row.side]:
+        if row.minute <= entry or manual._price(row.strike) != strikes[row.side]:
             continue
-        if recorded and (pd.isna(row.contract_expiry) or str(pd.Timestamp(row.contract_expiry).date()) != expiry):
-            continue
-        if not recorded and not pd.isna(row.contract_expiry):
+        if _recorded_expiry(row) != recorded:
             continue
         if (price := _option_close(row)) is not None:
-            quotes.setdefault((row.minute, row.side), set()).add(price)
+            key = row.minute, row.side
+            priority = manual._price(row.volume) or 0, price
+            if key not in quotes or priority > quotes[key]:
+                quotes[key] = priority
     rules = dict(rules, trailing_armed=False)
     config = manual.option_fee_config(underlying)
+    exits = entry_prices.copy()
+    last_pair = entry, entry_prices
+    gaps = dict.fromkeys(SIDES, 0)
     for minute in range(entry + 1, exit_min + 1):
-        prices = [quotes.get((minute, side), set()) for side in SIDES]
-        time_label = f'{minute // 60:02}:{minute % 60:02}'
-        if any(len(values) != 1 for values in prices):
-            return f'Missing or conflicting fixed-strike quote at {time_label}'
-        exits = {side: next(iter(values)) for side, values in zip(SIDES, prices)}
+        for side in SIDES:
+            quote = quotes.get((minute, side))
+            if quote is None:
+                gaps[side] += 1
+            else:
+                gaps[side] = 0
+                exits[side] = quote[1]
+        reason = None
+        if max(gaps.values()) > _MAX_MISSING_MINUTES:
+            minute, exits = last_pair
+            reason = 'WINDOW_ROLL_EXIT'
+        elif not any(gaps.values()):
+            last_pair = minute, exits.copy()
         gross = round(sum(round((exits[side] - entry_prices[side]) * qty, 2) for side in SIDES), 2)
         charges = (round(sum(fees(config, entry_prices[side], exits[side], qty, day)['total_cost']
                              for side in SIDES), 2) if charge_buffer else 0.0)
         net = round(gross - charges, 2)
-        reason = _reason(rules, gross_mtm=gross, net_mtm=net)
+        reason = reason or _reason(rules, gross_mtm=gross, net_mtm=net)
         if reason or minute == exit_min:
+            time_label = f'{minute // 60:02}:{minute % 60:02}'
             return (day, strikes['CE'], strikes['PE'], entry_prices['CE'], exits['CE'], entry_prices['PE'],
                     exits['PE'], time_label, reason or 'EOD_EXIT', net, gross, charges, qty)
 
@@ -760,16 +790,11 @@ def backtest_ce_pe_basket(underlying, start_date, end_date, entry_time='09:20', 
                                                entry, exit_min, lake_root)
     trades, skipped = [], []
     if not spot.empty:
-        minute = spot.timestamp.dt.hour * 60 + spot.timestamp.dt.minute
         sessions = spot.timestamp.dt.strftime('%Y-%m-%d')
-        valid_entry = minute.eq(entry)
-        if 'candle_source' in spot:
-            valid_entry &= ~spot.candle_source.isin(('synthetic_ffill', 'quarantine_volume_zero'))
-        spot_entry = dict(zip(sessions[valid_entry], spot.loc[valid_entry, 'close']))
         calendar = _inferred_expiries(underlying, cycle)
         for day in sorted(sessions.unique()):
             inferred = next((expiry for expiry in calendar if expiry >= day), None) if day >= '2025-01-01' else None
-            trade = _session_backtest(day, spot_entry.get(day), option_days.get(day), offsets, underlying,
+            trade = _session_backtest(day, option_days.get(day), offsets, underlying,
                                       expiry_days_only, inferred, entry, exit_min, lots, rules, include_charges_buffer)
             if isinstance(trade, str):
                 skipped.append((day, trade))
@@ -783,6 +808,7 @@ def backtest_ce_pe_basket(underlying, start_date, end_date, entry_time='09:20', 
     summary = {
         'Total Sessions': len(ledger), 'Target Hits': int(counts.get('TARGET_PROFIT_HIT', 0)),
         'SL Hits': int(counts.get('MAX_LOSS_HIT', 0)), 'EOD Exits': int(counts.get('EOD_EXIT', 0)),
+        'Window Roll Exits': int(counts.get('WINDOW_ROLL_EXIT', 0)),
         'Trailing Lock Hits': int(counts.get('TRAILING_LOCK_HIT', 0)), 'Skipped Sessions': len(skipped),
         'Win Rate (%)': round(100 * (pnl > 0).mean(), 2) if len(pnl) else None,
         'Gross P&L (₹)': round(float(ledger['Gross P&L (₹)'].sum()), 2),

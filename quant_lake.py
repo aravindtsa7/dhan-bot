@@ -43,7 +43,7 @@ class QuantDataLake:
 
     @lake_consistent_read
     def query(self, instrument, start='2025-01-01', end=None, timeframe='1m',
-              dataset='spot_1m', csv=None):
+              dataset='spot_1m', csv=None, *, allow_duplicate_timestamps=False):
         if timeframe not in ('1m','3m','5m','15m','1d'):
             raise ValueError('Supported timeframes: 1m, 3m, 5m, 15m, 1d')
         if dataset == 'daily' and timeframe != '1d':
@@ -80,7 +80,7 @@ class QuantDataLake:
         if frame.empty:
             return frame
         frame['timestamp'] = pd.to_datetime(frame.timestamp, utc=True).dt.tz_convert(IST)
-        if frame.timestamp.duplicated().any():
+        if not allow_duplicate_timestamps and frame.timestamp.duplicated().any():
             raise ValueError('Overlapping lake partitions; run integrity verification')
         if csv:
             frame.to_csv(csv, index=False)

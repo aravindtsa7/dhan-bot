@@ -225,11 +225,11 @@ def _backtest_coverage(lake_root, underlying, revision):
 
 
 def _backtest_results(result, label):
-    summary = result['summary']
+    summary = {'Window Roll Exits': 0, **result['summary']}
     st.caption(label)
     for labels in (('Total Sessions', 'Target Hits', 'SL Hits', 'Trailing Lock Hits', 'EOD Exits'),
                    ('Win Rate (%)', 'Gross P&L (₹)', 'Est. Charges (₹)', 'Net P&L (₹)'),
-                   ('Max Drawdown (₹)', 'Profit Factor', 'Skipped Sessions')):
+                   ('Max Drawdown (₹)', 'Profit Factor', 'Window Roll Exits', 'Skipped Sessions')):
         for cell, name in zip(st.columns(len(labels)), labels):
             value = summary[name]
             if '₹' in name:
@@ -254,7 +254,8 @@ def _backtest_results(result, label):
         with exits:
             st.markdown('#### Exit Reason Breakdown')
             counts = {'Target Hit': summary['Target Hits'], 'SL Hit': summary['SL Hits'],
-                      'EOD Exit': summary['EOD Exits'], 'Trailing Lock': summary['Trailing Lock Hits']}
+                      'EOD Exit': summary['EOD Exits'], 'Trailing Lock': summary['Trailing Lock Hits'],
+                      'Window Roll Exits': summary['Window Roll Exits']}
             st.bar_chart(pd.Series(counts, name='Sessions'), horizontal=True, color='#22d3ee')
         st.markdown('#### Trade Ledger')
         st.dataframe(result['ledger'], hide_index=True, width='stretch')
@@ -306,7 +307,8 @@ def _render_backtest(lake_root):
             a, b = st.columns(2)
             trigger = a.number_input('Lock Trigger (₹)', min_value=0.01, value=300.0, step=50.0, key='basket_bt_trigger')
             floor = b.number_input('Lock Floor (₹)', min_value=0.0, value=100.0, step=50.0, key='basket_bt_floor')
-        st.caption('Entries and exits use paired 1-minute closes in IST. The first exit check is the minute after entry.')
+        st.caption('Entries require both 1-minute closes at entry time in IST. Missing exit quotes carry forward for up to '
+                   '3 minutes. A longer gap closes both legs at the last minute with quotes for both strikes.')
         st.caption('Legacy rolling candles use the exchange calendar when the contract expiry is absent.')
         if st.button('Run CE-PE Basket Backtest', type='primary', key='basket_bt_run',
                      disabled=ce is None or pe is None):
