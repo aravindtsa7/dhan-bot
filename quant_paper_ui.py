@@ -313,7 +313,7 @@ def _manual_contract(lake_root, positions):
     strikes = manual.list_option_strikes(underlying, expiry, side, lake_root=lake_root) if expiry else []
     badge, button = st.columns([4, 1], vertical_alignment='center')
     refresh = button.button('🔄 Refresh LTP', key='manual_refresh_ltp', width='stretch')
-    keys = [_manual_quote_key(p) for p in positions if p['status'] == 'OPEN' and not manual._is_watched(p)]
+    keys = [_manual_quote_key(p) for p in positions if manual._can_exit(p) and not manual._is_watched(p)]
     spot_key = ('IDX_I', str(manual.UNDERLYINGS[underlying][1]))
     if strikes:
         keys.append(spot_key)
@@ -367,9 +367,9 @@ def _manual_entry(root, mode, side, contract, quotes, confirmed):
                                    help='The INR target uses P&L after estimated charges. Stop loss and breakeven use price movement.')
     ltp = quotes.get(_manual_quote_key(contract)) if contract else None
     if mode == 'PAPER' and order_type == 'LIMIT':
-        st.caption('PAPER limits fill immediately at the limit or a lower available LTP.')
+        st.caption('PAPER buy limits fill at the current LTP when it is at or below the limit.')
     disabled = (contract is None or (mode == 'LIVE' and not confirmed) or
-                (order_type == 'LIMIT' and not limit) or (mode == 'PAPER' and order_type == 'MARKET' and ltp is None))
+                (order_type == 'LIMIT' and not limit) or (mode == 'PAPER' and ltp is None))
     if st.button(f'BUY {side}', type='primary', width='stretch', key='manual_buy', disabled=disabled):
         def buy():
             opened = manual.place_manual_option_order(
@@ -385,9 +385,11 @@ def _manual_entry(root, mode, side, contract, quotes, confirmed):
 
 
 def _manual_watch_label(position):
+    if position.get('pending_entry_exit'):
+        return 'Waiting for entry cancellation'
     if not position['auto_exit_enabled']:
         return 'Off'
-    if position['status'] != 'OPEN':
+    if not manual._can_exit(position):
         return position['status'].title()
     if position.get('auto_exit_reason'):
         return 'Exit triggered'
@@ -399,7 +401,7 @@ def _manual_watch_label(position):
 
 
 def _manual_edit_targets(root, position):
-    if position['status'] != 'OPEN' or position.get('auto_exit_reason'):
+    if not manual._can_exit(position) or position.get('auto_exit_reason') or position.get('pending_entry_exit'):
         return
     position_id = position['id']
     inr = position['sl_tp_unit'] == 'INR'
@@ -447,13 +449,13 @@ def _manual_positions(root, positions, quotes, confirmed):
         qty, entry = position['quantity'], position['entry_price']
         pnl = (ltp - entry) * qty if ltp is not None and entry is not None and qty else None
         live = position['mode'] == 'LIVE'
-        is_open = position['status'] == 'OPEN'
+        can_exit = manual._can_exit(position)
         cells = st.columns(widths, vertical_alignment='center', gap='small')
         values = (position['trading_symbol'], position['side'], f"{qty / position['lot_size']:g}", str(qty),
                   rupees(entry), rupees(ltp), rupees(pnl), position['mode'], _manual_watch_label(position))
         for cell, value in zip(cells, values):
             cell.text(value)
-        details = [position['status']] if not is_open else []
+        details = [position['status']] if position['status'] != 'OPEN' else []
         if position.get('auto_exit_reason'):
             details.append(position['auto_exit_reason'])
         if position.get('include_charges_buffer'):
@@ -463,14 +465,14 @@ def _manual_positions(root, positions, quotes, confirmed):
         if details:
             cells[0].caption(' · '.join(details))
         if cells[-1].button('Exit', key=f"manual_exit_{position['id']}",
-                            disabled=not is_open or (not confirmed if live else ltp is None),
+                            disabled=not can_exit or (not confirmed if live else ltp is None),
                             help=f"Exit {position['trading_symbol']}"):
             _manual_action(lambda: manual.exit_manual_position(
                 position['id'], ltp=ltp, live_confirmed=confirmed, root=root), live=live)
         if error := manual.manual_watch_error(position['id'], root):
             st.warning(error)
         _manual_edit_targets(root, position)
-    opened = [p for p in positions if p['status'] == 'OPEN']
+    opened = [p for p in positions if manual._can_exit(p)]
     has_live = any(p['mode'] == 'LIVE' for p in opened)
     if st.button('Exit All Manual Positions', key='manual_exit_all',
                  disabled=not opened or (has_live and not confirmed)):
@@ -486,7 +488,7 @@ def _render_manual_positions(root, confirmed):
         positions = [p for p in manual.load_manual_positions(root)
                      if p['status'] in ('OPEN', 'ENTRY PENDING', 'EXIT PENDING')]
         events = manual.load_manual_order_history(root)
-        keys = [_manual_quote_key(p) for p in positions if p['status'] == 'OPEN' and not manual._is_watched(p)]
+        keys = [_manual_quote_key(p) for p in positions if manual._can_exit(p) and not manual._is_watched(p)]
         quotes = _manual_quotes(keys)
         cache = st.session_state.get('manual_quote_cache', {})
         now = time.monotonic()

@@ -155,7 +155,7 @@ def fetch_mcx_option_ltp(security_id, *, fresh_only=False):
 
 
 def mcx_open_quote_keys(positions, baskets):
-    keys = {(SEGMENT, position['security_id']) for position in positions if position['status'] == 'OPEN'}
+    keys = {(SEGMENT, position['security_id']) for position in positions if manual._can_exit(position)}
     keys.update((SEGMENT, leg['security_id']) for item in baskets if item['status'] not in basket.DONE
                 for leg in item['legs'].values() if leg['quantity'])
     return keys

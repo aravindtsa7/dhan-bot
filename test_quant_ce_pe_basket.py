@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event
+import time
 import unittest
 from unittest.mock import patch
 
@@ -20,6 +21,7 @@ PE = ('NSE_FNO', '101')
 CE = ('NSE_FNO', '102')
 ENTRY = {PE: 140, CE: 120}
 TARGET = {PE: 180, CE: 90}
+SESSION_START = datetime(2026, 11, 27, 9, 20, tzinfo=manual.IST)
 
 
 def fill(order_id, quantity, price, status='TRADED'):
@@ -33,6 +35,10 @@ class BasketTests(unittest.TestCase):
         self.lake = Path(temp.name)
         self.root = self.lake / 'paper_trades'
         (self.lake / 'api-scrip-master.csv').write_text(MASTER, encoding='utf-8')
+        clock = patch.object(basket, 'time', wraps=time)
+        self.clock = clock.start()
+        self.clock.time.return_value = SESSION_START.timestamp()
+        self.addCleanup(clock.stop)
         self.addCleanup(basket.stop_basket_monitor, self.root)
         allowed = patch('quant_manual_options._request', side_effect=AssertionError('Unexpected broker request'))
         self.broker = allowed.start()
@@ -80,6 +86,7 @@ class BasketTests(unittest.TestCase):
 
     def test_three_lot_basket_stops_on_price_loss_even_during_entry_grace(self):
         with patch('quant_manual_options.time.time', return_value=2_000_000_000.0) as clock:
+            self.clock.time.side_effect = clock
             self.enter(lots=3, max_loss_inr=300, include_charges_buffer=True, quotes={PE: 4000, CE: 4000})
             clock.return_value += 0.5
             flat, = basket.evaluate_and_manage_baskets(self.root, quotes={PE: 4000, CE: 4000})
@@ -121,6 +128,108 @@ class BasketTests(unittest.TestCase):
         self.assertEqual(self.saved(), [opened])
         closed = basket.close_basket(opened['id'], root=self.root, quotes=ENTRY)
         self.assertEqual((closed['status'], closed['exit_reason']), ('CLOSED', 'MANUAL_EXIT'))
+
+    def test_paper_eod_latches_at_1515_and_waits_for_both_quotes(self):
+        self.assertEqual(self.enter()['eod_exit_time'], '15:15')
+        self.clock.time.return_value = SESSION_START.replace(hour=15, minute=14, second=59).timestamp()
+        before, = basket.evaluate_and_manage_baskets(self.root, quotes=ENTRY)
+        self.assertEqual((before['status'], before['exit_reason']), ('ACTIVE', None))
+        self.clock.time.return_value += 1
+        waiting, = basket.evaluate_and_manage_baskets(self.root, quotes={PE: 140})
+        self.assertEqual((waiting['status'], waiting['exit_reason']), ('ACTIVE', 'EOD_EXIT'))
+        self.assertIn('both PAPER legs', waiting['error'])
+        closed, = basket.evaluate_and_manage_baskets(self.root, quotes=TARGET)
+        self.assertEqual((closed['status'], closed['exit_reason']), ('CLOSED', 'EOD_EXIT'))
+
+    @patch('quant_manual_options._credentials', return_value=('client', 'token'))
+    def test_live_eod_uses_default_for_legacy_basket_and_sells_without_quotes(self, credentials):
+        def broker(method, path, client, token, payload=None):
+            if path == '/positions':
+                return 200, [dict(securityId=sid, exchangeSegment=segment, productType='INTRADAY', netQty=65)
+                             for segment, sid in (PE, CE)]
+            self.assertEqual((method, path), ('POST', '/orders'))
+            key = payload['exchangeSegment'], payload['securityId']
+            return 200, fill(payload['transactionType'] + key[1], 65, ENTRY[key])
+
+        self.broker.side_effect = broker
+        self.enter(mode='LIVE', live_confirmed=True)
+        stored = self.saved()
+        stored[0].pop('eod_exit_time')
+        (self.root / basket.FILE).write_text(json.dumps(stored), encoding='utf-8')
+        self.clock.time.return_value = SESSION_START.replace(hour=15, minute=15).timestamp()
+        closed, = basket.evaluate_and_manage_baskets(self.root, quotes={})
+        self.assertEqual((closed['status'], closed['exit_reason'], closed['eod_exit_time']),
+                         ('CLOSED', 'EOD_EXIT', '15:15'))
+        self.assertEqual([leg['exit_orders'][0]['filled_qty'] for leg in closed['legs'].values()], [65, 65])
+
+    @patch('quant_manual_options._credentials', return_value=('client', 'token'))
+    def test_pending_exit_does_not_block_rejected_sibling_and_attempt_limits_are_independent(self, credentials):
+        sells = []
+        pe_pending = True
+
+        def broker(method, path, client, token, payload=None):
+            if path == '/positions':
+                return 200, [dict(securityId=sid, exchangeSegment=segment, productType='INTRADAY', netQty=65)
+                             for segment, sid in (PE, CE)]
+            if path == '/orders/pe-exit':
+                return 200, dict(orderId='pe-exit', orderStatus='PENDING' if pe_pending else 'REJECTED')
+            self.assertEqual((method, path), ('POST', '/orders'))
+            key = payload['exchangeSegment'], payload['securityId']
+            if payload['transactionType'] == 'BUY':
+                return 200, fill('buy-' + key[1], 65, ENTRY[key])
+            sells.append(key)
+            self.assertEqual(payload['quantity'], 65)
+            if key == CE:
+                return 400, {'errorMessage': 'rejected by broker'}
+            if pe_pending:
+                return 200, dict(orderId='pe-exit', orderStatus='PENDING')
+            return 200, fill('pe-retry', 65, TARGET[PE])
+
+        self.broker.side_effect = broker
+        self.enter(mode='LIVE', live_confirmed=True)
+        initial, = basket.evaluate_and_manage_baskets(self.root, quotes=TARGET)
+        self.assertIn('CE SELL REJECTED', initial['error'])
+        start = self.clock.time.return_value
+        for elapsed, ce_attempts in ((4, 1), (5, 2), (10, 3), (basket.EXIT_PENDING_TIMEOUT, 3)):
+            self.clock.time.return_value = start + elapsed
+            pending, = basket.evaluate_and_manage_baskets(self.root, quotes={})
+            self.assertEqual((sells.count(PE), sells.count(CE)), (1, ce_attempts))
+            self.assertEqual(pending['status'], 'EXIT_PENDING')
+        self.assertIn('PE SELL pe-exit is PENDING. Exit confirmation timed out.', pending['error'])
+        self.assertIn('CE Open qty 65 after 3 SELL attempts.', pending['error'])
+
+        pe_pending = False
+        self.clock.time.return_value += 1
+        pending, = basket.evaluate_and_manage_baskets(self.root, quotes={})
+        self.assertEqual((sells.count(PE), sells.count(CE)), (2, 3))
+        self.assertEqual((pending['legs']['PE']['quantity'], pending['legs']['CE']['quantity']), (0, 65))
+
+    @patch('quant_manual_options._credentials', return_value=('client', 'token'))
+    def test_active_external_flat_leg_reconciles_and_sells_only_protected_sibling(self, credentials):
+        sells = []
+
+        def broker(method, path, client, token, payload=None):
+            if path == '/positions':
+                return 200, [dict(securityId=sid, exchangeSegment=segment, productType='INTRADAY',
+                                  netQty=0 if sid == PE[1] else 65) for segment, sid in (PE, CE)]
+            self.assertEqual((method, path), ('POST', '/orders'))
+            key = payload['exchangeSegment'], payload['securityId']
+            if payload['transactionType'] == 'BUY':
+                return 200, fill('buy-' + key[1], 65, ENTRY[key])
+            sells.append((key, payload['quantity']))
+            return 200, fill('sell-' + key[1], 65, 121)
+
+        self.broker.side_effect = broker
+        self.enter(mode='LIVE', live_confirmed=True)
+        closed, = basket.evaluate_and_manage_baskets(self.root, quotes={})
+        self.assertEqual((closed['status'], closed['exit_reason']), ('CLOSED', 'EXTERNAL_POSITION_DRIFT'))
+        pe = closed['legs']['PE']
+        self.assertEqual((pe['status'], pe['quantity'], pe['external_closed_qty'], pe['exit_orders']),
+                         ('EXTERNALLY CLOSED', 0, 65, []))
+        self.assertEqual(closed['legs']['CE']['realized_pnl'], 65)
+        self.assertIsNone(closed['realized_pnl'])
+        basket.evaluate_and_manage_baskets(self.root, quotes={})
+        self.assertEqual(sells, [(CE, 65)])
 
     @patch('quant_manual_options._credentials', return_value=('client', 'token'))
     def test_live_two_leg_entry_and_auto_exit_submit_concurrently(self, credentials):
@@ -379,46 +488,67 @@ class BasketBacktestTests(unittest.TestCase):
                          [120, 140, 126, 141, 'EOD_EXIT'])
         self.assertTrue(result['skipped'].empty)
 
-    def test_one_to_three_missing_minutes_carry_forward_the_last_leg_quote(self):
+    def test_missing_quote_is_unresolved_even_if_the_leg_later_reappears(self):
         for gap in (1, 2, 3):
             with self.subTest(gap=gap):
                 self.fixture(gap_minutes=gap)
-                exit_time = f'09:{20 + gap}'
-                result = self.run_backtest(exit_time=exit_time)
-                trade = result['ledger'].iloc[-1]
-                self.assertEqual(trade[['Exit Time', 'Exit Reason', 'CE Exit', 'PE Exit']].tolist(),
-                                 [exit_time, 'EOD_EXIT', 121 if gap < 3 else 122, 140])
-                self.assertTrue(result['skipped'].empty)
-                if gap < 3:
-                    recovered = self.run_backtest()['ledger'].iloc[-1]
-                    self.assertEqual(recovered[['Exit Time', 'PE Exit']].tolist(), ['09:23', 141])
+                result = self.run_backtest()
+                self.assertEqual(result['ledger']['Date'].tolist(), list(self.days[:2]))
+                self.assertEqual(result['skipped'].to_dict('records'),
+                                 [{'Date': self.days[-1], 'Reason': 'UNRESOLVED_DATA_GAP'}])
 
-    def test_window_roll_exits_both_legs_at_the_last_observed_pair(self):
+    def test_backtest_prefix_is_invariant_when_later_window_roll_data_arrives(self):
         day = self.days[0]
         stamps = [f'{day} 09:{minute}' for minute in range(20, 28)]
-        self.write('index_spot_1m', 'NIFTY', [dict(timestamp=stamp, close=24000) for stamp in stamps])
-        for side, prices in (('CE', [120, 122, 200, 201, 202, 203, 205, 210]),
-                             ('PE', [140, 141, 143, 144, 145, 146, 147, 148])):
+
+        def publish(length):
+            self.write('index_spot_1m', 'NIFTY', [dict(timestamp=stamp, close=24000) for stamp in stamps[:length]])
+            for side, prices in (('CE', [120, 122, 200, 201, 202, 203, 205, 210]),
+                                 ('PE', [140, 141, 143, 144, 145, 146, 147, 148])):
+                self.write('options_rolling_1m', f'NIFTY_{side}_ATM_WEEK1', [
+                    dict(timestamp=stamp, close=price, contract_expiry=self.expiry,
+                         strike=24100 if side == 'CE' and 2 <= index <= 5 else 24000)
+                    for index, (stamp, price) in enumerate(zip(stamps[:length], prices))
+                ])
+
+        publish(3)
+        prefix_exit = self.run_backtest(exit_time='09:27', target_profit_inr=100)['ledger']
+        prefix_gap = self.run_backtest(exit_time='09:27', target_profit_inr=5000)
+        publish(len(stamps))
+        full_exit = self.run_backtest(exit_time='09:27', target_profit_inr=100)['ledger']
+        full_gap = self.run_backtest(exit_time='09:27', target_profit_inr=5000)
+        pd.testing.assert_frame_equal(prefix_exit, full_exit)
+        trade = full_exit.iloc[0]
+        self.assertEqual(trade[['Exit Time', 'Exit Reason', 'CE Exit', 'PE Exit']].tolist(),
+                         ['09:21', 'TARGET_PROFIT_HIT', 122, 141])
+        pd.testing.assert_frame_equal(prefix_gap['skipped'], full_gap['skipped'])
+        self.assertTrue(prefix_gap['ledger'].empty)
+        self.assertTrue(full_gap['ledger'].empty)
+        self.assertEqual(full_gap['skipped'].to_dict('records'), [{'Date': day, 'Reason': 'UNRESOLVED_DATA_GAP'}])
+        self.assertEqual(full_gap['summary']['Unresolved Data Gaps'], 1)
+
+    def test_synthetic_forward_fill_is_not_executable_at_eod(self):
+        day = self.days[0]
+        self.write('index_spot_1m', 'NIFTY', [dict(timestamp=f'{day} 09:20', close=24000)])
+        for side in ('CE', 'PE'):
             self.write('options_rolling_1m', f'NIFTY_{side}_ATM_WEEK1', [
-                dict(timestamp=stamp, close=price, contract_expiry=self.expiry,
-                     strike=24100 if side == 'CE' and 2 <= index <= 5 else 24000)
-                for index, (stamp, price) in enumerate(zip(stamps, prices))
+                dict(timestamp=f'{day} 09:{minute}', strike=24000, close=price, contract_expiry=self.expiry,
+                     candle_source='synthetic_ffill' if side == 'PE' and minute == 21 else 'observed')
+                for minute, price in ((20, 120), (21, 130 if side == 'CE' else 120))
             ])
-        result = self.run_backtest(exit_time='09:27', target_profit_inr=5000)
-        trade = result['ledger'].iloc[0]
-        self.assertEqual(trade[['Exit Time', 'Exit Reason', 'CE Exit', 'PE Exit', 'Gross P&L (₹)']].tolist(),
-                         ['09:21', 'WINDOW_ROLL_EXIT', 122, 141, 195])
-        self.assertEqual(result['summary']['Window Roll Exits'], 1)
-        self.assertTrue(result['skipped'].empty)
+        result = self.run_backtest(exit_time='09:21')
+        self.assertTrue(result['ledger'].empty)
+        self.assertEqual(result['skipped'].to_dict('records'), [{'Date': day, 'Reason': 'UNRESOLVED_DATA_GAP'}])
 
     def test_missing_entry_pair_still_skips_without_using_later_quotes(self):
         day, empty_day = self.days[:2]
         self.write('index_spot_1m', 'NIFTY', [dict(timestamp=f'{date} 09:20', close=24000)
                                              for date in (day, empty_day)])
-        for side, minutes in (('CE', (20, 21)), ('PE', (21,))):
+        for side in ('CE', 'PE'):
             self.write('options_rolling_1m', f'NIFTY_{side}_ATM_WEEK1', [
-                dict(timestamp=f'{day} 09:{minute}', strike=24000, close=120, contract_expiry=self.expiry)
-                for minute in minutes
+                dict(timestamp=f'{day} 09:{minute}', strike=24000, close=120, contract_expiry=self.expiry,
+                     candle_source='synthetic_ffill' if side == 'PE' and minute == 20 else 'observed')
+                for minute in (20, 21)
             ])
         result = self.run_backtest()
         self.assertTrue(result['ledger'].empty)
@@ -483,10 +613,10 @@ class BasketBacktestTests(unittest.TestCase):
         app.button(key='basket_bt_run').click().run()
         self.assertFalse(app.exception)
         metrics = {metric.label: metric.value for metric in app.metric}
-        self.assertEqual(metrics['Total Sessions'], '3')
-        self.assertEqual(metrics['Window Roll Exits'], '1')
-        self.assertEqual(len(app.dataframe), 1)
-        self.assertIn('WINDOW_ROLL_EXIT', app.dataframe[0].value['Exit Reason'].tolist())
+        self.assertEqual(metrics['Total Sessions'], '2')
+        self.assertEqual(metrics['Unresolved Data Gaps'], '1')
+        self.assertEqual(len(app.dataframe), 2)
+        self.assertIn('UNRESOLVED_DATA_GAP', app.dataframe[1].value['Reason'].tolist())
         app.session_state['basket_tabs'] = 'Live / Paper Basket'
         app.run()
         self.assertFalse(app.exception)

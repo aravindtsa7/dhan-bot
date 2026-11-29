@@ -1,7 +1,9 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event
+import time
 import unittest
 from unittest.mock import patch
 
@@ -30,6 +32,7 @@ CE, PE = ('MCX_COMM', '100'), ('MCX_COMM', '101')
 ENTRY = {CE: 120, PE: 140}
 WIN = {CE: 124, PE: 142}
 LOSS = {CE: 117, PE: 138}
+SESSION_START = datetime(2026, 11, 27, 9, 20, tzinfo=manual.IST)
 
 
 def fill(sid, side, qty, price):
@@ -46,6 +49,10 @@ class MCXOptionsTests(unittest.TestCase):
         self.master.write_text(MASTER, encoding='utf-8')
         self.ce = mcx.resolve_mcx_option_contract('CRUDEOIL', EXPIRY, 8000, 'CE', self.master)
         self.pe = mcx.resolve_mcx_option_contract('CRUDEOIL', EXPIRY, 8000, 'PE', self.master)
+        clock = patch.object(basket, 'time', wraps=time)
+        self.clock = clock.start()
+        self.clock.time.return_value = SESSION_START.timestamp()
+        self.addCleanup(clock.stop)
         broker = patch('quant_manual_options._request', side_effect=AssertionError('Unexpected Dhan request'))
         self.broker = broker.start()
         self.addCleanup(broker.stop)
@@ -257,11 +264,24 @@ class MCXOptionsTests(unittest.TestCase):
         self.assertEqual(closed['exit_reason'], 'TARGET_PROFIT_HIT')
         self.assertAlmostEqual(closed['realized_pnl'], 800 - closed['estimated_charges'])
 
+    def test_mcx_baskets_use_configured_and_default_eod_times_in_ist(self):
+        with self.assertRaisesRegex(ValueError, 'HH:MM'):
+            self.enter_pair(eod_exit_time='invalid')
+        self.assertEqual(self.enter_pair(eod_exit_time='22:45')['eod_exit_time'], '22:45')
+        self.assertEqual(self.enter_pair()['eod_exit_time'], '23:15')
+        self.clock.time.return_value = SESSION_START.replace(hour=22, minute=45).timestamp()
+        custom, default = mcx.evaluate_and_manage_mcx_baskets(self.root, quotes=ENTRY)
+        self.assertEqual((custom['status'], custom['exit_reason'], default['status']), ('CLOSED', 'EOD_EXIT', 'ACTIVE'))
+        self.clock.time.return_value = SESSION_START.replace(hour=23, minute=15).timestamp()
+        _, default = mcx.evaluate_and_manage_mcx_baskets(self.root, quotes=ENTRY)
+        self.assertEqual((default['status'], default['exit_reason']), ('CLOSED', 'EOD_EXIT'))
+
     def test_three_lot_goldm_manual_and_basket_ignore_fee_only_loss(self):
         gold = mcx.resolve_mcx_option_contract('GOLDM', EXPIRY, 120000, 'CE', self.master)
         ce, pe = ('MCX_COMM', gold['security_id']), ('MCX_COMM', '110')
         flat = {ce: 12000, pe: 12000}
         with patch('quant_manual_options.time.time', return_value=2_000_000_000.0) as clock:
+            self.clock.time.side_effect = clock
             mcx.place_mcx_manual_order(gold, 3, ltp=12000, stop_loss=300, include_charges_buffer=True, root=self.root)
             mcx.enter_mcx_ce_pe_basket('GOLDM', EXPIRY, 120000, 120000, 3, lake_root=self.lake,
                                       max_loss_inr=300, include_charges_buffer=True, quotes=flat)

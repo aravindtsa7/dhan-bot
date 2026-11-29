@@ -43,7 +43,7 @@ class ManualOptionsTests(unittest.TestCase):
         self.master.write_text(MASTER, encoding='utf-8')
         self.contract = manual.resolve_option_contract('NIFTY', '2099-12-01', 24000, 'CE',
                                                       lake_root=self.lake)
-        for method in ('get', 'post'):
+        for method in ('get', 'post', 'delete'):
             mock = patch(f'quant_manual_options.requests.{method}', side_effect=AssertionError('Unexpected HTTP'))
             setattr(self, method, mock.start())
             self.addCleanup(mock.stop)
@@ -98,11 +98,18 @@ class ManualOptionsTests(unittest.TestCase):
         self.post.assert_not_called()
 
     @patch('quant_manual_options.fetch_option_ltp', return_value=None)
-    def test_paper_limit_fills_offline_and_market_requires_quote(self, quote):
+    def test_paper_limits_require_a_quote_and_fill_only_when_the_limit_is_marketable(self, quote):
         with self.assertRaisesRegex(ValueError, 'LTP is unavailable'):
             manual.place_manual_option_order(self.contract, root=self.root)
-        position = manual.place_manual_option_order(self.contract, order_type='LIMIT', limit_price=99, root=self.root)
-        self.assertEqual(position['entry_price'], 99)
+        with self.assertRaisesRegex(ValueError, 'LTP is unavailable'):
+            manual.place_manual_option_order(self.contract, order_type='LIMIT', limit_price=100, root=self.root)
+        with self.assertRaisesRegex(ValueError, 'below the current LTP'):
+            manual.place_manual_option_order(self.contract, order_type='LIMIT', limit_price=99, ltp=100, root=self.root)
+        self.assertEqual(manual.load_manual_positions(self.root), [])
+        self.assertEqual(manual.load_manual_order_history(self.root), [])
+        position = manual.place_manual_option_order(self.contract, order_type='LIMIT', limit_price=105,
+                                                     ltp=100, root=self.root)
+        self.assertEqual(position['entry_price'], 100)
         with self.assertRaisesRegex(ValueError, 'PAPER exit'):
             manual.exit_manual_position(position['id'], root=self.root)
         self.assertEqual(manual.load_manual_positions(self.root)[0]['status'], 'OPEN')
@@ -202,6 +209,67 @@ class ManualOptionsTests(unittest.TestCase):
         closed = manual.exit_manual_position(bought['id'], live_confirmed=True, root=self.root)
         self.assertEqual((closed['status'], closed['realized_pnl']), ('CLOSED', 1755))
         self.assertEqual(self.post.call_args.kwargs['json']['quantity'], 65)
+
+    @patch('quant_manual_options._credentials', return_value=('test-client', 'test-token'))
+    def test_watcher_protects_partial_live_entry_and_sells_final_verified_quantity(self, credentials):
+        self.post.side_effect = [response(200, fill('B1', 30, 100, 'PART_TRADED')),
+                                 response(200, fill('S1', 45, 110))]
+        holding = {'securityId': '100', 'exchangeSegment': 'NSE_FNO', 'productType': 'INTRADAY', 'netQty': 45}
+        requests_seen = []
+
+        def get(url, **kwargs):
+            requests_seen.append(('GET', url.rsplit('/', 1)[-1]))
+            if url.endswith('/positions'):
+                return response(200, [holding])
+            if ('DELETE', 'B1') in requests_seen:
+                return response(200, fill('B1', 45, 100, 'CANCELLED'))
+            return response(200, fill('B1', 30, 100, 'PART_TRADED'))
+
+        def delete(url, **kwargs):
+            requests_seen.append(('DELETE', url.rsplit('/', 1)[-1]))
+            return response(202, {})
+
+        self.get.side_effect = get
+        self.delete.side_effect = delete
+        bought = manual.place_manual_option_order(self.contract, mode='LIVE', live_confirmed=True,
+                                                  target_profit=250, stop_loss=250, root=self.root)
+        key = ('NSE_FNO', '100')
+        watched, = manual.evaluate_and_manage_manual_positions(self.root, quotes={key: 104})
+        self.assertEqual((watched['status'], watched['quantity']), ('ENTRY PENDING', 30))
+        self.assertEqual(manual.manual_watch_instruments(self.root), {key})
+        self.delete.assert_not_called()
+        self.assertEqual(self.post.call_count, 1)
+
+        closed, = manual.evaluate_and_manage_manual_positions(self.root, quotes={key: 110})
+        self.assertEqual((closed['id'], closed['status'], closed['exit_reason'], closed['realized_pnl']),
+                         (bought['id'], 'CLOSED', 'TARGET_PROFIT_HIT', 450))
+        self.assertEqual(requests_seen[-3:], [('DELETE', 'B1'), ('GET', 'B1'), ('GET', 'positions')])
+        sell = self.post.call_args.kwargs['json']
+        self.assertEqual((sell['transactionType'], sell['quantity']), ('SELL', 45))
+
+    @patch('quant_manual_options._credentials', return_value=('test-client', 'test-token'))
+    def test_partial_manual_exit_waits_for_confirmed_cancellation_even_without_auto_rules(self, credentials):
+        self.post.side_effect = [response(200, fill('B1', 30, 100, 'PART_TRADED')),
+                                 response(200, fill('S1', 30, 95))]
+        self.delete.side_effect = [response(202, {})]
+        self.get.side_effect = [response(200, {'orderId': 'B1', 'orderStatus': 'CANCELLED'}),
+                                response(200, fill('B1', 30, 100, 'CANCELLED')),
+                                response(200, [{'securityId': '100', 'exchangeSegment': 'NSE_FNO',
+                                                'productType': 'INTRADAY', 'netQty': 30}])]
+        bought = manual.place_manual_option_order(self.contract, mode='LIVE', live_confirmed=True, root=self.root)
+        with self.assertRaisesRegex(ValueError, 'Confirm Live'):
+            manual.exit_all_manual_positions(root=self.root)
+        self.delete.assert_not_called()
+        pending, = manual.exit_all_manual_positions(root=self.root, live_confirmed=True)
+        self.assertEqual((pending['id'], pending['status'], pending['pending_entry_exit']),
+                         (bought['id'], 'ENTRY PENDING', 'MANUAL_EXIT'))
+        self.assertEqual(self.post.call_count, 1)
+
+        closed, = manual.evaluate_and_manage_manual_positions(self.root, quotes={})
+        self.assertEqual((closed['status'], closed['exit_reason'], closed['realized_pnl']),
+                         ('CLOSED', 'MANUAL_EXIT', -150))
+        self.assertEqual(self.post.call_args.kwargs['json']['quantity'], 30)
+        self.delete.assert_called_once()
 
     @patch('quant_manual_options.fetch_market_ltps')
     @patch('quant_manual_options.start_manual_monitor')
@@ -377,7 +445,8 @@ class ManualOptionsTests(unittest.TestCase):
         self.assertEqual(manual.load_manual_positions(self.root)[0]['exit_reason'], 'TARGET_PROFIT_HIT')
 
     @patch('quant_manual_options.fetch_market_ltps')
-    def test_manual_and_basket_share_a_batch_for_overlapping_contracts(self, fetch):
+    @patch('quant_ce_pe_basket.time.time', return_value=2_000_000_000.0)
+    def test_manual_and_basket_share_a_batch_for_overlapping_contracts(self, clock, fetch):
         import quant_ce_pe_basket as baskets
 
         ce, pe = ('NSE_FNO', '100'), ('NSE_FNO', '102')

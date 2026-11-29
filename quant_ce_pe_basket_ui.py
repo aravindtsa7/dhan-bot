@@ -75,11 +75,13 @@ def _render_builder(lake_root, root, *, has_live):
             leg['column'].caption(f"{contract['trading_symbol']} · Lot size {contract['lot_size']} · Live LTP {rupees(ltp)}")
 
     st.markdown('#### Risk & Auto-Exit Rules')
-    target_col, loss_col = st.columns(2)
+    target_col, loss_col, eod_col = st.columns(3)
     target = target_col.number_input('Target Profit (₹)', min_value=0.01, value=500.0, step=50.0,
                                     key='basket_target')
     loss = loss_col.number_input('Max Stop Loss (₹)', min_value=0.0, value=500.0, step=50.0,
                                 key='basket_loss', help='Zero disables the combined stop loss.')
+    eod = eod_col.time_input('EOD Exit (IST)', value=time.fromisoformat(basket.EQUITY_EOD_EXIT_TIME),
+                             step=60, key='basket_eod_exit')
     trail_col, buffer_col = st.columns(2)
     trailing = trail_col.checkbox('Trailing Profit Lock', key='basket_trailing')
     buffer = buffer_col.checkbox('Deduct Est. Brokerage/Taxes Buffer', key='basket_charges',
@@ -106,6 +108,7 @@ def _render_builder(lake_root, root, *, has_live):
                 ce_limit_price=legs['CE']['limit'], pe_limit_price=legs['PE']['limit'],
                 target_profit_inr=target, max_loss_inr=loss, trailing_lock_trigger_inr=trigger,
                 trailing_lock_floor_inr=floor, include_charges_buffer=buffer, mode=mode,
+                eod_exit_time=eod.strftime('%H:%M'),
                 live_confirmed=confirmed, root=root, lake_root=lake_root)
             basket.start_basket_monitor(root)
         except (ValueError, OSError) as exc:
@@ -122,6 +125,7 @@ def _render_basket(item, root, confirmed):
         state = 'ACTIVE / WATCHING' if item['status'] == 'ACTIVE' else item['status'].replace('_', ' ')
         st.markdown(f"#### {item['underlying']} · {item['expiry']} · {item['mode']}")
         st.badge(state, color='green' if item['status'] == 'ACTIVE' else 'orange')
+        st.caption(f"EOD square-off at {item['eod_exit_time']} IST")
         if item.get('error'):
             st.warning(item['error'])
         marks = item.get('leg_marks', {})
@@ -225,11 +229,11 @@ def _backtest_coverage(lake_root, underlying, revision):
 
 
 def _backtest_results(result, label):
-    summary = {'Window Roll Exits': 0, **result['summary']}
+    summary = result['summary']
     st.caption(label)
     for labels in (('Total Sessions', 'Target Hits', 'SL Hits', 'Trailing Lock Hits', 'EOD Exits'),
                    ('Win Rate (%)', 'Gross P&L (₹)', 'Est. Charges (₹)', 'Net P&L (₹)'),
-                   ('Max Drawdown (₹)', 'Profit Factor', 'Window Roll Exits', 'Skipped Sessions')):
+                   ('Max Drawdown (₹)', 'Profit Factor', 'Unresolved Data Gaps', 'Skipped Sessions')):
         for cell, name in zip(st.columns(len(labels)), labels):
             value = summary[name]
             if '₹' in name:
@@ -254,8 +258,7 @@ def _backtest_results(result, label):
         with exits:
             st.markdown('#### Exit Reason Breakdown')
             counts = {'Target Hit': summary['Target Hits'], 'SL Hit': summary['SL Hits'],
-                      'EOD Exit': summary['EOD Exits'], 'Trailing Lock': summary['Trailing Lock Hits'],
-                      'Window Roll Exits': summary['Window Roll Exits']}
+                      'EOD Exit': summary['EOD Exits'], 'Trailing Lock': summary['Trailing Lock Hits']}
             st.bar_chart(pd.Series(counts, name='Sessions'), horizontal=True, color='#22d3ee')
         st.markdown('#### Trade Ledger')
         st.dataframe(result['ledger'], hide_index=True, width='stretch')
@@ -307,8 +310,8 @@ def _render_backtest(lake_root):
             a, b = st.columns(2)
             trigger = a.number_input('Lock Trigger (₹)', min_value=0.01, value=300.0, step=50.0, key='basket_bt_trigger')
             floor = b.number_input('Lock Floor (₹)', min_value=0.0, value=100.0, step=50.0, key='basket_bt_floor')
-        st.caption('Entries require both 1-minute closes at entry time in IST. Missing exit quotes carry forward for up to '
-                   '3 minutes. A longer gap closes both legs at the last minute with quotes for both strikes.')
+        st.caption('Entry and exit require observed 1-minute closes for both legs at the same minute. '
+                   'A missing quote for either fixed strike before exit marks the session unresolved.')
         st.caption('Legacy rolling candles use the exchange calendar when the contract expiry is absent.')
         if st.button('Run CE-PE Basket Backtest', type='primary', key='basket_bt_run',
                      disabled=ce is None or pe is None):

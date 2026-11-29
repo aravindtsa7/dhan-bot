@@ -1,4 +1,5 @@
 """MCX manual and basket tickets for the terminal."""
+from datetime import time
 from pathlib import Path
 
 import pandas as pd
@@ -105,7 +106,7 @@ def _manual_builder(lake_root, root, mode, confirmed):
                          help='The INR target uses P&L after estimated charges. Stop loss and breakeven use price movement.')
     ltp = quotes.get(key)
     disabled = (not contract or not contract['pnl_multiplier'] or (mode == 'LIVE' and not confirmed)
-                or (order == 'LIMIT' and not price) or (mode == 'PAPER' and order == 'MARKET' and not ltp))
+                or (order == 'LIMIT' and not price) or (mode == 'PAPER' and not ltp))
     if st.button(f'BUY {side}', type='primary', key='mcx_manual_buy', disabled=disabled):
         _action(lambda: mcx.place_mcx_manual_order(
             contract, lots, mode=mode, order_type=order, limit_price=price, product=product, ltp=ltp,
@@ -157,20 +158,23 @@ def _manual_monitor(root, confirmed):
             mark.metric('Live LTP', rupees(ltp),
                         help='Last available quote.' if ltp is not None and key not in quotes else None)
             pnl.metric('Unrealized P&L', rupees(p['unrealized_pnl']))
+            can_exit = manual._can_exit(p)
             status = p['status'] if p['status'] != 'OPEN' else 'Off'
-            if p['status'] == 'OPEN' and p['auto_exit_enabled']:
+            if p.get('pending_entry_exit'):
+                status = 'Waiting for entry cancellation'
+            elif can_exit and p['auto_exit_enabled']:
                 status = p.get('auto_exit_reason') or ('Breakeven armed' if p.get('trailing_breakeven_armed')
                                                       else 'Watching' if p['current_ltp'] else 'Waiting for LTP')
             watch.caption('Auto-Watch Status')
             watch.write(status)
             if action.button('Exit', key=f'mcx_exit_{position_id}',
-                             disabled=p['status'] != 'OPEN' or (live and not confirmed)):
+                             disabled=not can_exit or (live and not confirmed)):
                 _action(lambda: mcx.exit_mcx_manual_position(position_id, ltp=quotes.get(key),
                                                              live_confirmed=confirmed, root=root),
                         'mcx_manual', root, live=live)
             if error := manual.manual_watch_error(position_id, root):
                 st.warning(error)
-            if p['status'] == 'OPEN' and not p.get('auto_exit_reason'):
+            if can_exit and not (p.get('auto_exit_reason') or p.get('pending_entry_exit')):
                 unit = '₹' if p['sl_tp_unit'] == 'INR' else 'pts'
                 step = 10.0 if p['sl_tp_unit'] == 'INR' else .05
                 with st.form(f'mcx_rules_{position_id}', border=False):
@@ -183,7 +187,7 @@ def _manual_monitor(root, confirmed):
                 if save:
                     _action(lambda: mcx.update_mcx_manual_targets(position_id, target_profit=target, stop_loss=stop, root=root),
                             'mcx_manual', root)
-    opened = [p for p in positions if p['status'] == 'OPEN']
+    opened = [p for p in positions if manual._can_exit(p)]
     live = any(p['mode'] == 'LIVE' for p in opened)
     if st.button('Exit All MCX Positions', key='mcx_exit_all', disabled=not opened or (live and not confirmed)):
         _action(lambda: mcx.exit_all_mcx_manual_positions(root=root, quotes=quotes, live_confirmed=confirmed),
@@ -216,10 +220,12 @@ def _basket_builder(lake_root, root, mode, confirmed):
     target = a.number_input('Target Profit (₹)', min_value=.01, value=500.0, step=50.0, key='mcx_basket_target')
     loss = b.number_input('Max Stop Loss (₹)', min_value=0.0, value=500.0, step=50.0, key='mcx_basket_stop')
     product = c.selectbox('Product', ('INTRADAY', 'MARGIN'), key='mcx_basket_product')
-    a, b = st.columns(2)
+    a, b, c = st.columns(3)
     trailing = a.checkbox('Trailing Profit Lock', key='mcx_basket_trailing')
     charges = b.checkbox('Deduct Est. Charges Buffer', key='mcx_basket_charges',
                          help='Target and trailing profit lock use net MTM. Max stop loss uses gross MTM.')
+    eod = c.time_input('EOD Exit (IST)', value=time.fromisoformat(baskets.MCX_EOD_EXIT_TIME),
+                       step=60, key='mcx_basket_eod_exit')
     trigger = floor = None
     if trailing:
         a, b = st.columns(2)
@@ -233,6 +239,7 @@ def _basket_builder(lake_root, root, mode, confirmed):
             name, expiry, legs['CE']['strike'], legs['PE']['strike'], lots, product_type=product,
             target_profit_inr=target, max_loss_inr=loss, trailing_lock_trigger_inr=trigger,
             trailing_lock_floor_inr=floor, include_charges_buffer=charges, mode=mode,
+            eod_exit_time=eod.strftime('%H:%M'),
             live_confirmed=confirmed, root=root, lake_root=lake_root),
             'mcx_basket', root, live=mode == 'LIVE', start=True)
 
@@ -255,6 +262,7 @@ def _basket_monitor(root, confirmed):
         with st.container(border=True):
             st.markdown(f"**{item['underlying']} · {item['expiry']} · {item['mode']}**")
             st.caption('ACTIVE / WATCHING' if item['status'] == 'ACTIVE' else item['status'].replace('_', ' '))
+            st.caption(f"EOD square-off at {item['eod_exit_time']} IST")
             marks = item.get('leg_marks', {})
             a, b, c = st.columns(3)
             for side, column in zip(baskets.SIDES, (a, b)):
@@ -265,7 +273,7 @@ def _basket_monitor(root, confirmed):
                 column.metric(f'{side} Entry vs LTP', f"{rupees(leg['entry_price'])} → {rupees(ltp)}",
                               delta=rupees(mark['pnl']) if mark.get('pnl') is not None else None,
                               help='Last available quote.' if ltp is not None and key not in quotes else None)
-                column.caption(leg['trading_symbol'])
+                column.caption(f"{leg['trading_symbol']} · Open qty {leg['quantity']} · {leg['status']}")
             mtm, target = item.get('net_mtm'), item['target_profit_inr']
             c.metric('Combined Net MTM', rupees(mtm))
             if item['include_charges_buffer'] and item.get('gross_mtm') is not None:

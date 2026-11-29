@@ -359,13 +359,13 @@ def _fill_status(position):
     position.update(entry_price=entry_price, exit_price=sell_value / sold if sold else None,
                     quantity=bought - sold,
                     realized_pnl=round(pnl_units(position, sell_value - sold * (entry_price or 0)), 2))
+    if bought and 'entered_at_epoch' not in position:
+        position['entered_at_epoch'] = time.time()
     if entry['status'] not in TERMINAL:
         position['status'] = 'ENTRY PENDING'
     elif any(order['status'] not in TERMINAL for order in exit_orders):
         position['status'] = 'EXIT PENDING'
     elif position['quantity']:
-        if not exit_orders and 'entered_at_epoch' not in position:
-            position['entered_at_epoch'] = time.time()
         position['status'] = 'OPEN'
     else:
         position['status'] = 'CLOSED' if bought else entry['status']
@@ -425,6 +425,20 @@ def live_order_path(order):
     return '/orders/' + (order.get('id') or 'external/' + order['correlation_id'])
 
 
+def _refresh_order(order, credentials):
+    path = live_order_path(order)
+    code, body = _request('GET', path, *credentials)
+    if isinstance(body, dict):
+        status = str(body.get('orderStatus')).upper()
+        if status in {'CANCELLED', 'EXPIRED'} or (status == 'REJECTED' and order['filled_qty']):
+            reported = body.get('filledQty')
+            filled = 0 if reported in (0, '0') else _integer(reported)
+            if filled is None or not order['filled_qty'] <= filled <= order['quantity']:
+                return path, code, body  # Wait for a valid cumulative fill on the terminal order.
+    _apply_response(order, code, body)
+    return path, code, body
+
+
 def _submit(root, positions, position, side, quantity, order_type, price, credentials, ledger, *, reason=None):
     client, token = credentials
     order = new_live_order('manual', quantity)
@@ -434,6 +448,7 @@ def _submit(root, positions, position, side, quantity, order_type, price, creden
     else:
         order.update(reason=reason, submitted_at=time.time())
         position['exit_orders'].append(order)
+        position.pop('pending_entry_exit', None)
     _fill_status(position)
     _save(root, positions, [_event(position, side, order, method='POST', path='/orders', request=payload)], ledger)
     code, body = _request('POST', '/orders', client, token, payload)
@@ -499,11 +514,12 @@ def place_manual_option_order(contract, lots=1, *, mode='PAPER', order_type='MAR
     else:
         quote = _price(ltp)
         if quote is None:
-            quote = fetch_option_ltp(sid, contract['exchange_segment'])
-        fill = min(quote, price) if quote and price else quote or price
-        if not fill:
-            raise ValueError('LTP is unavailable. Refresh the quote or enter a PAPER limit price.')
-        position['entry_order'] = _filled_order(quantity, fill)
+            quote = _price(fetch_option_ltp(sid, contract['exchange_segment']))
+        if quote is None:
+            raise ValueError('LTP is unavailable. Refresh the quote before placing a PAPER order.')
+        if order_type == 'LIMIT' and price < quote:
+            raise ValueError(f'PAPER buy limit {price:g} is below the current LTP {quote:g}.')
+        position['entry_order'] = _filled_order(quantity, quote)
     root = Path(root)
     with publication_lock(root, ledger.manual_namespace):
         recover_publication(root, ledger.manual_namespace, _locked=True)
@@ -521,29 +537,64 @@ def place_manual_option_order(contract, lots=1, *, mode='PAPER', order_type='MAR
         return _mark(position, {(position['exchange_segment'], str(sid)): quote})
 
 
-def _check_broker_quantity(root, position, positions, credentials, ledger):
-    client, token = credentials
-    if client != position['client_id']:
-        raise ValueError('This LIVE position belongs to a different Dhan client ID.')
-    code, rows = _request('GET', '/positions', client, token)
-    if code != 200 or not isinstance(rows, list):
-        raise ValueError('Unable to verify the open quantity at Dhan.')
-    def position_key(row):
-        return row['security_id'], row['exchange_segment'], row['product']
+def _position_key(row):
+    return row['security_id'], row['exchange_segment'], row['product']
 
-    key = position_key(position)
-    available = sum(int(row.get('netQty') or 0) for row in rows if
-                    (str(row.get('securityId')), row.get('exchangeSegment'), row.get('productType')) == key)
-    tracked = sum(p['quantity'] for p in positions if p.get('client_id') == client and position_key(p) == key)
+
+def _broker_net_quantity(rows, position):
+    key = _position_key(position)
+    try:
+        return sum(int(str(row['netQty'])) for row in rows if
+                   (str(row.get('securityId')), row.get('exchangeSegment'), row.get('productType')) == key)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"Dhan returned an invalid net quantity for {position['trading_symbol']}.") from exc
+
+
+def _broker_positions(credentials):
+    code, rows = _request('GET', '/positions', *credentials)
+    if code != 200 or not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError('Unable to verify the open quantity at Dhan.')
+    return rows
+
+
+def _check_broker_quantity(root, position, positions, credentials, ledger):
+    client = credentials[0]
+    available = _broker_net_quantity(_broker_positions(credentials), position)
+    key = _position_key(position)
+    tracked = sum(p['quantity'] for p in positions if p.get('client_id') == client and _position_key(p) == key)
     from quant_ce_pe_basket import _read as read_baskets
     tracked += sum(leg['quantity'] for basket in read_baskets(root, ledger) if basket.get('client_id') == client
-                   for leg in basket['legs'].values() if position_key(leg) == key)
+                   for leg in basket['legs'].values() if _position_key(leg) == key)
     if available < tracked:
         raise ValueError('Dhan reports insufficient open quantity for this manual exit.')
 
 
+def _can_exit(position):
+    return position['status'] == 'OPEN' or (position['mode'] == 'LIVE' and position['status'] == 'ENTRY PENDING'
+                                          and position['quantity'] > 0)
+
+
+def _cancel_entry_remainder(root, positions, position, credentials, ledger, reason):
+    entry = position['entry_order']
+    now = time.time()
+    if not position.get('pending_entry_exit'):
+        position['pending_entry_exit'] = reason
+        _save(root, positions, [], ledger)
+    if entry.get('id') and now - entry.get('cancel_attempted_at', 0) >= AUTO_RETRY_SECONDS:
+        entry['cancel_attempted_at'] = now
+        _save(root, positions, [], ledger)
+        path = live_order_path(entry)
+        code, body = _request('DELETE', path, *credentials)
+        event = _event(position, 'BUY', entry, method='DELETE', path=path, code=code, response=body)
+        path, code, body = _refresh_order(entry, credentials)
+        _fill_status(position)
+        _save(root, positions, [event, _event(position, 'BUY', entry, method='GET', path=path,
+                                             code=code, response=body)], ledger)
+    return entry['status'] in TERMINAL
+
+
 def exit_manual_position(position_id, *, ltp=None, live_confirmed=False, reason='MANUAL_EXIT', root=PAPER_ROOT,
-                         ledger=EQUITY_LEDGER):
+                         ledger=EQUITY_LEDGER, _resume_entry_exit=False):
     root = Path(root)
     if reason not in AUTO_REASONS | {'MANUAL_EXIT'}:
         raise ValueError('Unknown manual exit reason.')
@@ -552,22 +603,29 @@ def exit_manual_position(position_id, *, ltp=None, live_confirmed=False, reason=
         recover_publication(root, ledger.manual_namespace, _locked=True)
         positions = _read_positions(root, ledger)
         position = next((p for p in positions if p['id'] == position_id), None)
-        if not position or position['status'] != 'OPEN':
+        if not position or not _can_exit(position):
             raise ValueError('This manual position is no longer open for exit.')
+        if _resume_entry_exit and position.get('pending_entry_exit') != reason:
+            raise ValueError('The saved partial-entry exit is no longer pending.')
         if automated and (not position.get('auto_exit_enabled') or position.get('auto_exit_reason') != reason):
             raise ValueError('The position has no matching automatic exit signal.')
-        quantity = position['quantity']
         if position['mode'] == 'LIVE':
             if automated and not _auto_retry_ready(position, time.time()):
                 raise ValueError('An automatic square-off attempt is pending a retry.')
             consent = position.get('live_auto_exit_authorized', False) if automated else live_confirmed
             credentials = _credentials_for_live(consent)
+            if credentials[0] != position['client_id']:
+                raise ValueError('This LIVE position belongs to a different Dhan client ID.')
+            if position['entry_order']['status'] not in TERMINAL and not _cancel_entry_remainder(
+                    root, positions, position, credentials, ledger, reason):
+                return dict(position)
             _check_broker_quantity(root, position, positions, credentials, ledger)
-            return _submit(root, positions, position, 'SELL', quantity, 'MARKET', 0, credentials, ledger, reason=reason)
+            return _submit(root, positions, position, 'SELL', position['quantity'], 'MARKET', 0,
+                           credentials, ledger, reason=reason)
         price = _price(ltp) or fetch_option_ltp(position['security_id'], position['exchange_segment'])
         if price is None:
             raise ValueError('LTP is unavailable for this PAPER exit.')
-        order = _filled_order(quantity, price)
+        order = _filled_order(position['quantity'], price)
         order['reason'] = reason
         position['exit_orders'].append(order)
         _fill_status(position)
@@ -576,7 +634,7 @@ def exit_manual_position(position_id, *, ltp=None, live_confirmed=False, reason=
 
 
 def exit_all_manual_positions(*, quotes=None, live_confirmed=False, root=PAPER_ROOT, ledger=EQUITY_LEDGER):
-    positions = [p for p in load_manual_positions(root, quotes=quotes, ledger=ledger) if p['status'] == 'OPEN']
+    positions = [p for p in load_manual_positions(root, quotes=quotes, ledger=ledger) if _can_exit(p)]
     if any(p['mode'] == 'LIVE' for p in positions) and not live_confirmed:
         raise ValueError('Confirm Live Real-Money Order to exit all manual positions.')
     results = []
@@ -610,14 +668,8 @@ def refresh_manual_orders(root=PAPER_ROOT, *, auto_only=False, ledger=EQUITY_LED
             for side, order in orders:
                 if order['status'] in TERMINAL:
                     continue
-                path = live_order_path(order)
-                code, body = _request('GET', path, client, token)
                 before = dict(order)
-                cancelled_without_fills = (isinstance(body, dict) and
-                                           body.get('orderStatus') in {'CANCELLED', 'EXPIRED'} and
-                                           body.get('filledQty') is None)
-                if not cancelled_without_fills:
-                    _apply_response(order, code, body)
+                path, code, body = _refresh_order(order, (client, token))
                 _fill_status(position)
                 if not auto_only or order != before:
                     events.append(_event(position, side, order, method='GET', path=path, code=code, response=body))
@@ -627,7 +679,7 @@ def refresh_manual_orders(root=PAPER_ROOT, *, auto_only=False, ledger=EQUITY_LED
 
 def _pending_order_check(position, auto_only):
     return (position['status'] in ('ENTRY PENDING', 'EXIT PENDING')
-            and (not auto_only or position.get('auto_exit_enabled')))
+            and (not auto_only or position.get('auto_exit_enabled') or position.get('pending_entry_exit')))
 
 
 _UNCHANGED = object()
@@ -644,7 +696,7 @@ def update_manual_position_targets(position_id, *, target_profit=_UNCHANGED, sto
         recover_publication(root, ledger.manual_namespace, _locked=True)
         positions = _read_positions(root, ledger)
         position = next((p for p in positions if p['id'] == position_id), None)
-        if not position or position['status'] != 'OPEN' or position.get('auto_exit_reason'):
+        if not position or not _can_exit(position) or position.get('auto_exit_reason') or position.get('pending_entry_exit'):
             raise ValueError('Targets can only be edited on an open position before square-off starts.')
         if changes:
             position.update(changes)
@@ -700,7 +752,7 @@ def _risk_signal(position, ltp, now):
 
 
 def _is_watched(position):
-    return (position['status'] == 'OPEN' and position.get('auto_exit_enabled') and
+    return (_can_exit(position) and position.get('auto_exit_enabled') and
             position['expiry'] >= _today() and
             (position.get('auto_exit_reason') or any(position.get(key) for key in
                                                     ('target_profit', 'stop_loss', 'trailing_breakeven_trigger'))))
@@ -732,6 +784,11 @@ def _auto_exit_signals(root, quotes, ledger):
         positions = _read_positions(root, ledger)
         changed = False
         for position in positions:
+            key = root, position['id']
+            if reason := position.get('pending_entry_exit'):
+                if _can_exit(position) and time.monotonic() >= _retry_after.get(key, 0):
+                    signals.append((position['id'], None, reason, True))
+                continue
             if not _is_watched(position):
                 continue
             ltp = _price(quotes.get((position['exchange_segment'], position['security_id'])))
@@ -742,13 +799,12 @@ def _auto_exit_signals(root, quotes, ledger):
                 if reason:
                     position['auto_exit_reason'] = reason
                 changed |= bool(reason) or armed != position.get('trailing_breakeven_armed')
-            if not reason or ltp is None:
+            if not reason or (ltp is None and position['mode'] == 'PAPER'):
                 continue
-            key = root, position['id']
             if len(_auto_attempts(position)) >= MAX_AUTO_ATTEMPTS:
                 _watch_errors[key] = 'Automatic square-off needs attention after repeated broker attempts.'
             elif _auto_retry_ready(position, now) and time.monotonic() >= _retry_after.get(key, 0):
-                signals.append((position['id'], ltp, reason))
+                signals.append((position['id'], ltp, reason, False))
         if changed:
             _save(root, positions, [], ledger)
     return signals
@@ -776,17 +832,21 @@ def evaluate_and_manage_manual_positions(root=PAPER_ROOT, *, quotes=None, ledger
                 _watch_errors.pop((root, position['id']), None)
         positions = load_manual_positions(root, ledger=ledger)
     keys = {(p['exchange_segment'], p['security_id']) for p in positions if _is_watched(p)}
-    if not keys:
+    if not keys and not any(p.get('pending_entry_exit') for p in positions):
         _watch_marks.pop(book, None)
         return load_manual_positions(root, ledger=ledger)
     if quotes is None:
-        quotes = fetch_market_ltps(keys)
+        quotes = fetch_market_ltps(keys) if keys else {}
     _watch_marks[book] = (time.monotonic(), quotes)
-    for position_id, ltp, reason in _auto_exit_signals(root, quotes, ledger):
+    for position_id, ltp, reason, resume in _auto_exit_signals(root, quotes, ledger):
         key = root, position_id
         try:
-            result = exit_manual_position(position_id, ltp=ltp, reason=reason, root=root, ledger=ledger)
-            if result['status'] == 'OPEN':
+            result = exit_manual_position(position_id, ltp=ltp, reason=reason, root=root, ledger=ledger,
+                                          live_confirmed=resume and reason == 'MANUAL_EXIT', _resume_entry_exit=resume)
+            if result.get('pending_entry_exit'):
+                _watch_errors[key] = 'Waiting for Dhan to confirm cancellation and the final entry fill quantity.'
+                _retry_after[key] = time.monotonic() + AUTO_RETRY_SECONDS
+            elif result['status'] == 'OPEN' and reason in AUTO_REASONS:
                 _watch_errors[key] = 'Dhan did not close the full quantity. The watcher will retry.'
             else:
                 _watch_errors.pop(key, None)
