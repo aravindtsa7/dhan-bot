@@ -10,6 +10,28 @@ from quant_publication import lake_consistent_read
 
 IST = 'Asia/Kolkata'
 ROOT = Path(__file__).resolve().parent / 'data_lake'
+ROLLING_OPTION_OFFSETS = (-3, -2, -1, 0, 1, 2, 3)
+ROLLING_WING_OFFSETS = tuple(offset for offset in ROLLING_OPTION_OFFSETS if abs(offset) > 1)
+
+
+def rolling_moneyness(offset):
+    return f'ATM{offset:+d}' if offset else 'ATM'
+
+
+def uncovered_date_ranges(start, end, covered):
+    """Subtract sorted or unsorted exclusive-end intervals from a date range."""
+    cursor = start
+    for lo, hi in sorted(covered):
+        if hi <= cursor:
+            continue
+        if lo > cursor:
+            yield cursor, min(lo, end)
+        cursor = max(cursor, hi)
+        if cursor >= end:
+            return
+    if cursor < end:
+        yield cursor, end
+
 
 class QuantDataLake:
     def __init__(self, root=ROOT):

@@ -100,9 +100,9 @@ class WorkflowTests(unittest.TestCase):
 
     def test_options_plan_preserves_underlying_ids_and_excludes_bank_options(self):
         plan=build_plan(self.root,'NIFTY Spot + Options','2026-10-22','2026-10-22',now='2026-10-23 16:00+05:30')
-        self.assertEqual(len(plan['jobs']),7)
+        self.assertEqual(len(plan['jobs']),15)
         options=[j for j in plan['jobs'] if j['dataset']=='options_rolling_1m']
-        self.assertEqual(len(options),6);self.assertTrue(all(j['payload']['securityId']==13 for j in options))
+        self.assertEqual(len(options),14);self.assertTrue(all(j['payload']['securityId']==13 for j in options))
         self.assertEqual(len(build_plan(self.root,'BANKNIFTY Spot','2026-10-22','2026-10-22',now='2026-10-23 16:00+05:30')['jobs']),1)
 
     def test_force_refresh_expands_partial_selection_without_losing_neighbor_dates(self):

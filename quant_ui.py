@@ -489,7 +489,7 @@ with st.container(key='topbar'):
 
 page = st.session_state.page
 titles = {'Overview': ('Workspace Overview', 'Indian markets • Research at a glance'),
-          'Data Lake': ('Data Lab — Historical 1m Inventory & Backfill Engine', 'Manage local 1-minute Parquet archives (SPOT · OPTIONS · MCX FUTURES), repair gaps, or sync to the latest trading session.'),
+          'Data Lake': ('Data Lab — Historical 1m Inventory & Backfill Engine', 'Manage 1-minute Parquet archives, sync completed sessions, or backfill rolling option strikes through ATM±3.'),
           'Data Quality': ('Data Quality — Audit Inspector', 'Audit evidence · Quarantine & repair provenance'),
           'Backtests': ('Research & Backtest', 'Indian index options • Historical simulation'),
           'Reports': ('Research Reports', 'Saved runs • Trade ledgers & equity'),

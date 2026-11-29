@@ -15,7 +15,7 @@ import pandas as pd
 
 from quant_backtester import fees
 from quant_calendar import expiries, regular_session
-from quant_lake import QuantDataLake
+from quant_lake import QuantDataLake, rolling_moneyness
 import quant_manual_options as manual
 from quant_publication import _json as atomic_json, assert_publication_ready, publication_lock, recover_publication
 from quant_run_data import verify_files
@@ -850,9 +850,9 @@ def backtest_ce_pe_basket(underlying, start_date, end_date, entry_time='09:20', 
     offsets = set()
     for side, value in (('CE', ce_strike_offset), ('PE', pe_strike_offset)):
         offset = int(value)
-        if offset != value or (offset < 0 if side == 'CE' else offset > 0):
-            raise ValueError('CE offsets must be nonnegative integers and PE offsets nonpositive integers.')
-        offsets.add((side, f'ATM{offset:+}' if offset else 'ATM'))
+        if offset != value:
+            raise ValueError('CE and PE offsets must be integers.')
+        offsets.add((side, rolling_moneyness(offset)))
     rules = dict(target_profit_inr=target, max_loss_inr=loss,
                  trailing_lock_trigger_inr=trigger, trailing_lock_floor_inr=floor)
     spot, option_days, cycle = _history_inputs(underlying, start.isoformat(), (end + timedelta(days=1)).isoformat(),

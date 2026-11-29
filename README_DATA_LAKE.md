@@ -22,7 +22,7 @@ use a separate `--root`.
 ## Storage and provenance
 
 - `spot_1m/<instrument>/<chunk-start>.parquet`: indices and individually named MCX futures.
-- `options_rolling_1m/<underlying>_<CE|PE>_<ATM|ATM+1|ATM-1>_WEEK1/`: nearest weekly rolling series.
+- `options_rolling_1m/<underlying>_<CE|PE>_<offset>_WEEK1/`: nearest weekly rolling series, with ATM±3 configured by default.
 - `daily/<MCX contract>/`: available daily bars for each active contract.
 - `scrip_master/`: public Dhan master, source checksum, selected active contracts.
 - `quarantine/`: out-of-hours or invalid OHLCV rows with rejection reasons.
@@ -166,9 +166,11 @@ CSV exports include the displayed values; replay also includes strike, side,
 expiry basis and source-row/completeness metadata. Cache invalidation follows
 manifest changes, expiry-calendar revision, a two-minute TTL or manual refresh.
 
-**Wider data ingestion:** The original lake downloaded only ATM/ATM±1. A wider
-ladder cannot supply unrecorded quotes. To backfill actual ATM−10 through ATM+10
-data for the existing date universe, run:
+**Wider data ingestion:** The default is ATM−3 through ATM+3 for both NIFTY and
+SENSEX. The Data Lake **Rolling options coverage** panel backfills only ATM±2
+and ATM±3 for the selected dates. Latest sync looks for missing wing coverage
+within the last 30 calendar days. Use the historical range to fill older gaps.
+To request ATM−10 through ATM+10 for the existing date range, run:
 
 ```powershell
 .venv\Scripts\python.exe -u step2_build_data_lake.py --only options --option-wing 10 --end 2026-10-23
@@ -176,8 +178,8 @@ data for the existing date universe, run:
 
 This explicitly downloads the missing wings for both indices (42 streams per
 index), retains the original lake start date, and reuses complete matching
-partitions. It can make thousands of rate-limited API calls. The default wing
-remains 1 for compatibility. Dhan documents ATM±10 for near-expiry index options:
+partitions. It can make thousands of rate-limited API calls. Dhan documents
+ATM±10 for near-expiry index options:
 https://dhanhq.co/docs/v2/expired-options-data/. The UI automatically includes
 new wings after refresh. No broad broker backfill is run just by opening the tab.
 

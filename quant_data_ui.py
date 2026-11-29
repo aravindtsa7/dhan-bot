@@ -6,7 +6,7 @@ import pandas as pd
 import streamlit as st
 from quant_data_quality import (STATUSES, inventory, report_state, filtered_groups, group_status,
                                stream_sessions, preview_candles, preview_export, run_quality_check)
-from quant_data_workflows import range_panel, sync_panel, report_for_group
+from quant_data_workflows import range_panel, sync_panel, report_for_group, rolling_wing_backfill_panel
 from quant_coverage import finding_bucket
 from quant_option_chain_ui import render_option_chain
 
@@ -206,6 +206,7 @@ def render_data_explorer(lake):
 def render_data_lake(root):
     from quant_data_lab import render_inventory
     inv=inventory(root);state=report_state(root,inv)
+    rolling_wing_backfill_panel(root)
     render_inventory(root,inv,state)
     render_data_explorer(root)
 

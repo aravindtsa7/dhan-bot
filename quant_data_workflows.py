@@ -1,11 +1,12 @@
 """Native Streamlit range inspector and explicitly requested ingestion actions."""
-from datetime import date
+from datetime import date, timedelta
 import pandas as pd
 import streamlit as st
 
-from quant_coverage import PRODUCTS,targets,date_bounds,coverage_report,freshness,usability
-from quant_data_sync import CHOICES,build_plan,run_sync
+from quant_coverage import PRODUCTS,targets,date_bounds,coverage_report,freshness,usability,session_cutoff
+from quant_data_sync import CHOICES,ROLLING_BACKFILL_DAYS,ROLLING_INDEXES,build_plan,run_sync
 from quant_data_quality import file_stamp
+from quant_lake import ROLLING_OPTION_OFFSETS
 
 
 def evidence_token(root,inv):
@@ -92,11 +93,11 @@ def report_for_group(group,report):
     return 'Check selected range'
 
 
-def _run(root,selection,*,latest=False,start=None,end=None,skip=True):
+def _run(root,selection,*,latest=False,start=None,end=None,skip=True,rolling_wings_only=False):
     try:
         status=st.empty()
         with st.spinner('Downloading requested data, preserving cached partitions, then refreshing the audit…'):
-            result=run_sync(root,selection,start,end,latest=latest,skip=skip,
+            result=run_sync(root,selection,start,end,latest=latest,skip=skip,rolling_wings_only=rolling_wings_only,
                             progress=lambda i,total,name:status.caption(f'Request {i} / {total}: {name}'))
         status.empty();st.session_state.sync_result=result
         st.cache_data.clear();st.session_state.pop('range_report',None)
@@ -110,6 +111,26 @@ def _run(root,selection,*,latest=False,start=None,end=None,skip=True):
     except Exception as exc:st.error(f'Sync could not complete ({type(exc).__name__}). Existing data was retained where possible. Check the local audit before running a backtest. No secret values are displayed.')
 
 
+def rolling_wing_backfill_panel(root):
+    with st.expander(f'Rolling options coverage · ATM±{max(ROLLING_OPTION_OFFSETS)}'):
+        st.caption('Backfill ATM±2 and ATM±3 for both CE and PE. Cached sessions are reused.')
+        selected=st.selectbox('Index', ('Both indices', *ROLLING_INDEXES), key='rolling_wing_index')
+        products=ROLLING_INDEXES if selected=='Both indices' else (selected,)
+        cutoffs=[session_cutoff(root, product)['date'] for product in products]
+        if None in cutoffs:
+            st.info('No completed-session boundary is available for the selected index.')
+            return
+        latest=min(cutoffs)
+        earliest=date(2025,1,1)
+        a,b=st.columns(2)
+        start=a.date_input('From (IST)', max(earliest,latest-timedelta(days=ROLLING_BACKFILL_DAYS-1)),
+                           min_value=earliest,max_value=latest,key='rolling_wing_start')
+        end=b.date_input('To (IST)',latest,min_value=earliest,max_value=latest,key='rolling_wing_end')
+        if st.button('Backfill ATM±2 and ATM±3',key='rolling_wing_backfill',disabled=start>end):
+            selection='All Datasets' if selected=='Both indices' else f'{selected} OPTIONS'
+            _run(root,selection,start=start,end=end,rolling_wings_only=True)
+
+
 def sync_panel(root,*,historical_only=False):
     with st.container() if historical_only else st.expander('🔄 Sync Latest Data / ➕ Add Historical Data',expanded=False):
         st.caption('Only these download buttons contact DhanHQ. Uses local .env credentials and the existing one-time token-refresh fallback. No orders or traders are started.')
@@ -119,7 +140,7 @@ def sync_panel(root,*,historical_only=False):
                 plan=build_plan(root,selection,latest=True)
                 st.write(f"Latest sync: {plan['start'] or 'No cached-tail request'} → {str(pd.Timestamp(plan['end_exclusive']).date()-pd.Timedelta(days=1)) if plan['end_exclusive'] else 'Check contract metadata and freshness below'}")
                 st.caption(f"{len(plan['jobs'])} planned cached-stream requests. Each stream resumes from its own last stored date. Current MCX contract metadata is refreshed only after clicking.")
-                st.caption('Latest sync appends missing tails. To re-fetch gaps inside an already committed partition, use the historical range controls and turn off Skip already cached chunks.')
+                st.caption('Latest sync appends missing tails and checks up to 30 recent calendar days for ATM±2 and ATM±3 coverage. Use the historical controls to refresh other cached ranges.')
                 for info in {v['basis'] for v in plan['cutoffs'].values()}:st.caption(info)
                 with st.expander('Review latest requests'):
                     st.dataframe(pd.DataFrame([{'Stream / contract':j['meta']['instrument'],'Dataset':j['dataset'],'From':j['start'],'To (exclusive)':j['end']} for j in plan['jobs']]),hide_index=True,width='stretch')

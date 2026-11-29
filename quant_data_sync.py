@@ -13,8 +13,12 @@ import pandas as pd
 
 from quant_coverage import PRODUCTS, session_cutoff
 from quant_data_quality import read_document, safe_path, inventory, stream_sessions, parquet_metadata, file_stamp
+from quant_lake import ROLLING_OPTION_OFFSETS, ROLLING_WING_OFFSETS, rolling_moneyness, uncovered_date_ranges
 
 ENV_FILE=Path(__file__).with_name('.env')
+ROLLING_INDEXES = ('NIFTY', 'SENSEX')
+ROLLING_BACKFILL_DAYS = 30
+ROLLING_WING_NAMES = {rolling_moneyness(offset) for offset in ROLLING_WING_OFFSETS}
 CHOICES=('All Datasets','NIFTY Spot + Options','SENSEX Spot + Options','BANKNIFTY Spot','MCX Commodities',*PRODUCTS,
          'NIFTY SPOT','NIFTY OPTIONS','SENSEX SPOT','SENSEX OPTIONS','BANKNIFTY SPOT','CRUDEOIL FUT','GOLDM FUT','NATURALGAS FUT')
 
@@ -38,22 +42,18 @@ def selected_products(selection):
 
 
 def templates(manifest, products):
-    from step2_build_data_lake import FIELDS
+    from step2_build_data_lake import rolling_option_specs
     result={}
     for name,sid in [('NIFTY','13'),('SENSEX','51'),('BANKNIFTY','25')]:
         if name not in products: continue
         meta=dict(instrument=name,security_id=sid,exchange_segment='IDX_I',instrument_type='INDEX')
         result['spot_1m|'+name]=dict(dataset='spot_1m',meta=meta,endpoint='/charts/intraday',payload=dict(securityId=sid,exchangeSegment='IDX_I',instrument='INDEX',interval='1',oi=False))
         if name=='BANKNIFTY': continue
-        offsets={'ATM','ATM-1','ATM+1'}
-        offsets.update(m.group(1) for r in manifest.get('chunks',{}).values() if (m:=re.fullmatch(name+r'_(?:CE|PE)_(ATM(?:[+-]\d+)?)_WEEK1',r.get('instrument',''))))
-        for side in ('CE','PE'):
-            for offset in sorted(offsets):
-                stream=f'{name}_{side}_{offset}_WEEK1';exchange='NSE_FNO' if name=='NIFTY' else 'BSE_FNO'
-                opt=dict(meta,instrument=stream,option_type=side,moneyness=offset,expiry_flag='WEEK',expiry_code=1,
-                         underlying_security_id=sid,underlying_exchange_segment='IDX_I',exchange_segment=exchange,instrument_type='OPTIDX')
-                result['options_rolling_1m|'+stream]=dict(dataset='options_rolling_1m',meta=opt,endpoint='/charts/rollingoption',
-                    payload=dict(securityId=int(sid),exchangeSegment=exchange,instrument='OPTIDX',interval=1,expiryFlag='WEEK',expiryCode=1,strike=offset,drvOptionType='CALL' if side=='CE' else 'PUT',requiredData=FIELDS))
+        offsets=set(ROLLING_OPTION_OFFSETS)
+        offsets.update(int(m[1]) for r in manifest.get('chunks',{}).values()
+                       if (m:=re.fullmatch(name+r'_(?:CE|PE)_ATM([+-]\d+)_WEEK1',r.get('instrument',''))))
+        for spec in rolling_option_specs(meta, sorted(offsets)):
+            result['options_rolling_1m|'+spec['meta']['instrument']]=spec
     for r in manifest.get('chunks',{}).values():
         match=re.fullmatch(r'(CRUDEOIL|NATURALGAS|GOLDM)_(\d{4}-\d{2}-\d{2})_(\d+)',r.get('instrument',''))
         if not match or match[1] not in products: continue
@@ -64,17 +64,32 @@ def templates(manifest, products):
     return result
 
 
-def _subtract(start,end,covered):
-    cursor=start
-    for lo,hi in sorted(covered):
-        if hi<=cursor: continue
-        if lo>cursor: yield cursor,min(lo,end)
-        cursor=max(cursor,hi)
-        if cursor>=end:return
-    if cursor<end:yield cursor,end
+def _is_new_wing(spec):
+    return spec['dataset'] == 'options_rolling_1m' and spec['meta'].get('moneyness') in ROLLING_WING_NAMES
 
 
-def build_plan(root, selection, start=None, end=None, *, latest=False, skip=True, now=None, extra_templates=None):
+def _missing_stored_candles(old_files, new_file, dataset):
+    import duckdb
+    from pyarrow.parquet import read_schema
+
+    old_columns = ['timestamp']
+    new_columns = ['timestamp']
+    if dataset == 'options_rolling_1m':
+        old_names = set().union(*(read_schema(path).names for path in old_files))
+        new_names = set(read_schema(new_file).names)
+        for name in ('strike', 'contract_expiry'):
+            if name in old_names:
+                old_columns.append(name)
+                new_columns.append(name if name in new_names else f'NULL AS {name}')
+    previous, current = ', '.join(old_columns), ', '.join(new_columns)
+    with duckdb.connect() as db:
+        return db.execute(f'''SELECT count(*) FROM (
+            SELECT {previous} FROM read_parquet(?, union_by_name=true)
+            EXCEPT SELECT {current} FROM read_parquet(?))''', [old_files, str(new_file)]).fetchone()[0]
+
+
+def build_plan(root, selection, start=None, end=None, *, latest=False, skip=True, now=None, extra_templates=None,
+               rolling_wings_only=False):
     """Inclusive UI end; complete cached partitions are never partially overwritten."""
     from step2_build_data_lake import digest, windows
     root=Path(root);manifest,error=read_document(root/'ingestion_manifest.json')
@@ -82,9 +97,13 @@ def build_plan(root, selection, start=None, end=None, *, latest=False, skip=True
     manifest=manifest or {'chunks':{}}
     if not isinstance(manifest.get('chunks'),dict):raise ValueError('Repair the manifest before syncing.')
     products=selected_products(selection);inv=inventory(root)
+    if rolling_wings_only:
+        products=tuple(product for product in products if product in ROLLING_INDEXES)
+        if not products:raise ValueError('Choose NIFTY or SENSEX for the rolling-wing backfill.')
     specs=templates(manifest,products);specs.update(extra_templates or {})
     if selection.endswith(' SPOT'):specs={k:s for k,s in specs.items() if s['dataset']=='spot_1m'}
     if selection.endswith(' OPTIONS'):specs={k:s for k,s in specs.items() if s['dataset']=='options_rolling_1m'}
+    if rolling_wings_only:specs={k:s for k,s in specs.items() if _is_new_wing(s)}
     cutoffs={p:session_cutoff(root,p,now) for p in products}
     if latest:
         today=pd.Timestamp(now).date() if now is not None else pd.Timestamp.now(tz='Asia/Kolkata').date()
@@ -95,14 +114,19 @@ def build_plan(root, selection, start=None, end=None, *, latest=False, skip=True
         name=spec['meta']['instrument'];product=name.split('_')[0]
         cutoff=cutoffs[product]['date']
         if cutoff is None:raise ValueError('No completed-session boundary is available for '+product)
+        stream=inv['streams'].get(key)
+        core=(inv['streams'].get(f"options_rolling_1m|{product}_{spec['meta']['option_type']}_ATM_WEEK1")
+              if _is_new_wing(spec) else None)
         if latest:
-            stream=inv['streams'].get(key)
             lo=pd.Timestamp(stream['last']).date()+timedelta(days=1) if stream and stream['last'] else date(2025,1,1)
             # A previously empty future contract should not cause a latest sync
             # to silently request two years. Use the product's oldest active tail.
             if not stream or not stream['last']:
                 tails=[pd.Timestamp(s['last']).date() for s in inv['streams'].values() if s['underlying']==product and s['interval']=='1 minute' and s['last']]
                 lo=min(tails)+timedelta(days=1) if tails else cutoff
+            if core and core['first']:
+                recent=max(pd.Timestamp(core['first']).date(),cutoff-timedelta(days=ROLLING_BACKFILL_DAYS-1))
+                lo=min(lo,recent)
             hi=cutoff+timedelta(days=1)
         else:
             lo=pd.Timestamp(start).date();hi=pd.Timestamp(end).date()+timedelta(days=1)
@@ -113,6 +137,7 @@ def build_plan(root, selection, start=None, end=None, *, latest=False, skip=True
         if hi<=lo:continue
         starts.append(lo);ends.append(hi)
         records=[r for r in manifest['chunks'].values() if r.get('dataset')==spec['dataset'] and r.get('instrument')==name]
+        missing_days=sorted(date.fromisoformat(day) for day in set(stream_sessions(core))-set(stream_sessions(stream))) if core and stream and skip else []
         protected=[];retry=[]
         for r in records:
             a,b=pd.Timestamp(r['start']).date(),pd.Timestamp(r['end']).date()
@@ -127,6 +152,7 @@ def build_plan(root, selection, start=None, end=None, *, latest=False, skip=True
                 metadata,_=parquet_metadata(str(path),file_stamp(path)) if path.is_file() else (None,None)
                 tail=metadata.get('last') if metadata else None
                 if latest and tail and pd.Timestamp(tail).date()+timedelta(days=1)<min(b,hi):cached=False
+                if cached and any(max(a,lo)<=day<min(b,hi) for day in missing_days):cached=False
             if skip and cached:protected.append((a,b))
             else:retry.append((a,b))
         # Preserve exact partition bounds when refreshing an overlapping record.
@@ -135,13 +161,13 @@ def build_plan(root, selection, start=None, end=None, *, latest=False, skip=True
             if merged and a<merged[-1][1]:merged[-1]=(merged[-1][0],max(b,merged[-1][1]))
             else:merged.append((a,b))
         spans=list(merged)
-        for a,b in _subtract(lo,hi,protected+merged):spans.extend(windows(a,b))
+        for a,b in uncovered_date_ranges(lo,hi,protected+merged):spans.extend(windows(a,b))
         for a,b in spans:
             jobs.append(dict(**spec,start=str(a),end=str(b),key=f"{spec['dataset']}/{name}/{a}"))
     for product in products:
         if product in PRODUCTS[3:] and not any(s['meta']['instrument'].startswith(product+'_') for s in specs.values()):unavailable.append(product)
     jobs.sort(key=lambda j:(0 if j['dataset']=='spot_1m' and j['meta']['exchange_segment']=='IDX_I' else 1 if j['dataset']=='options_rolling_1m' else 2 if j['dataset']=='spot_1m' else 3,j['meta']['instrument'],j['start']))
-    return dict(selection=selection,products=list(products),latest=latest,skip=skip,start=str(min(starts)) if starts else None,
+    return dict(selection=selection,products=list(products),latest=latest,skip=skip,rolling_wings_only=rolling_wings_only,start=str(min(starts)) if starts else None,
                 end_exclusive=str(max(ends)) if ends else None,jobs=jobs,cutoffs={p:dict(v,date=str(v['date']) if v['date'] else None) for p,v in cutoffs.items()},
                 missing_contract_metadata=unavailable,manifest_fingerprint=hashlib.sha256(json.dumps(manifest,sort_keys=True).encode()).hexdigest())
 
@@ -184,7 +210,7 @@ def _promote(root, stage, records, manifest):
 
 
 def run_sync(root, selection, start=None, end=None, *, latest=False, skip=True, now=None, progress=None,
-             downloader=None, audit=None, discovery=None, check_credentials=True):
+             downloader=None, audit=None, discovery=None, check_credentials=True, rolling_wings_only=False):
     """Synchronous local job; never invoked on page render or rerun alone."""
     from step2_build_data_lake import Builder, writer_lock
     from quant_data_quality import run_quality_check
@@ -198,7 +224,7 @@ def run_sync(root, selection, start=None, end=None, *, latest=False, skip=True, 
     failures=[];committed=[];outcomes=[];stopped=None
     with writer_lock(root,timeout=120.0):
         before=inventory(root);before_sessions={sid:set(stream_sessions(s)) for sid,s in before['streams'].items()}
-        plan=build_plan(root,selection,start,end,latest=latest,skip=skip,now=now)
+        plan=build_plan(root,selection,start,end,latest=latest,skip=skip,now=now,rolling_wings_only=rolling_wings_only)
         commodity=[p for p in plan['products'] if p in PRODUCTS[3:]]
         if commodity:
             try:
@@ -254,12 +280,11 @@ def run_sync(root, selection, start=None, end=None, *, latest=False, skip=True, 
                         if digest(path)!=record['sha256']:raise ValueError('Staged checksum mismatch')
                         old_files=[str(safe_path(root,r['path'])) for _,r in old if r['status']=='complete']
                         if old_files:
-                            import duckdb
-                            with duckdb.connect() as db:
-                                lost=db.execute('SELECT count(*) FROM (SELECT timestamp FROM read_parquet(?,union_by_name=true) EXCEPT SELECT timestamp FROM read_parquet(?))',[old_files,str(path)]).fetchone()[0]
+                            lost=_missing_stored_candles(old_files,path,job['dataset'])
                             if lost:
-                                outcome.update(status='rejected replacement',reason=f'{lost} previously stored timestamps omitted')
-                                failures.append(job['meta']['instrument']+f': replacement omitted {lost} previously stored timestamps; existing partition retained.');continue
+                                unit='candles' if job['dataset']=='options_rolling_1m' else 'timestamps'
+                                outcome.update(status='rejected replacement',reason=f'{lost} previously stored {unit} omitted')
+                                failures.append(job['meta']['instrument']+f': replacement omitted {lost} previously stored {unit}; existing partition retained.');continue
                     for key,r in old:manifest['chunks'].pop(key)
                     manifest['chunks'][job['key']]=record;committed.append(record)
                 except Exception:
@@ -278,7 +303,7 @@ def run_sync(root, selection, start=None, end=None, *, latest=False, skip=True, 
         from quant_data_quality import _atomic_report
         history=root/'sync_history';history.mkdir(exist_ok=True)
         log=history/(pd.Timestamp.now(tz='Asia/Kolkata').strftime('%Y%m%dT%H%M%S%f')+'.json')
-        _atomic_report(log,dict(selection=selection,latest=latest,checked_at=pd.Timestamp.now(tz='Asia/Kolkata').isoformat(),outcomes=outcomes,failures=failures,audit_current=audit_current))
+        _atomic_report(log,dict(selection=selection,latest=latest,rolling_wings_only=rolling_wings_only,checked_at=pd.Timestamp.now(tz='Asia/Kolkata').isoformat(),outcomes=outcomes,failures=failures,audit_current=audit_current))
     after=inventory(root)
     sessions_added=sum(len(set(stream_sessions(s))-before_sessions.get(sid,set())) for sid,s in after['streams'].items())
     before_products={p:{d for sid,s in before['streams'].items() if s['underlying']==p for d in before_sessions[sid]} for p in PRODUCTS}

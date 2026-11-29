@@ -151,7 +151,11 @@ def render_inventory(root,inv,state):
             with st.expander(f"Sync messages ({len(synced_result['failures'])})",expanded=True):
                 for message in synced_result['failures']:st.warning(message)
     st.subheader('Historical Data Inventory')
-    st.caption('Rows are independent: spot uses only its own 09:15–15:20 candles; options uses its own six required rolling streams. MCX Clean measures continuity within each observed contract/session span, including partial listing days; it does not certify missing opening/closing hours or backtest readiness. Bars count unique valid minutes within these respective windows. The inspection drawer and Data Quality retain strict engine windows and prior-session selection. Absent history and expiry identity remain unverified. Repaired inputs count as present.')
+    st.caption('The spot health score uses 09:15–15:20 candles. The options score uses the six core ATM and ATM±1 streams. '
+               'The rolling coverage panel manages ATM±2 and ATM±3. MCX Clean measures continuity within each observed '
+               'contract/session span, including partial listing days. Bar counts use unique valid minutes within each window. '
+               'The inspection drawer and Data Quality check strict engine windows and prior-session selection. '
+               'Absent history and expiry identity require separate evidence. Repaired inputs count as present.')
     query=st.text_input('Filter inventory',placeholder='NIFTY, OPTIONS, MCX…',key='lab_filter').upper()
     for row in rows:
         if query and query not in row['label'] and not (query=='MCX' and row['segment']=='FUT'):continue

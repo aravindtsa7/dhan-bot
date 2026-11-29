@@ -567,6 +567,42 @@ class BasketBacktestTests(unittest.TestCase):
         self.assertEqual(ledger[['CE Strike', 'PE Strike', 'Net P&L (₹)']].iloc[0].tolist(), [24200, 23850, 3900])
         self.assertEqual(result['summary']['Skipped Sessions'], 2)
 
+    def test_fixed_strike_basket_uses_observed_wings_after_a_150_point_move(self):
+        day = self.days[0]
+        self.write('index_spot_1m', 'NIFTY', [dict(timestamp=f'{day} 09:{minute}', close=spot)
+                                             for minute, spot in ((20, 24000), (21, 24100), (22, 24150))])
+        for side, entry in (('CE', 120), ('PE', 140)):
+            streams = {0: [(20, 24000, entry), (21, 24100, 999), (22, 24150, 999)],
+                       -2: [(21, 24000, entry+1)], -3: [(22, 24000, entry+2)]}
+            for offset, quotes in streams.items():
+                name = f'NIFTY_{side}_{basket.rolling_moneyness(offset)}_WEEK1'
+                rows = [dict(timestamp=f'{day} 09:{minute}', strike=strike, close=price, contract_expiry=self.expiry)
+                        for minute, strike, price in quotes]
+                self.write('options_rolling_1m', name, rows)
+        result = self.run_backtest(exit_time='09:22')
+        trade = result['ledger'].iloc[0]
+        self.assertEqual(trade[['CE Strike', 'PE Strike', 'CE Exit', 'PE Exit', 'Exit Reason']].tolist(),
+                         [24000, 24000, 122, 142, 'EOD_EXIT'])
+        self.assertEqual(result['summary']['Unresolved Data Gaps'], 0)
+
+    def test_basket_ticket_lists_both_directions_for_both_legs(self):
+        self.fixture()
+        for side in ('CE', 'PE'):
+            for offset in (-3, -2, -1, 1, 2, 3):
+                name = f'NIFTY_{side}_{basket.rolling_moneyness(offset)}_WEEK1'
+                self.write('options_rolling_1m', name, [dict(timestamp=f'{self.days[0]} 09:20',
+                           strike=24000+50*offset, close=120, contract_expiry=self.expiry)])
+        app = AppTest.from_string('from quant_ce_pe_basket_ui import render_ce_pe_basket_page\n'
+                                  f'render_ce_pe_basket_page({str(self.lake)!r})', default_timeout=10)
+        app.session_state['basket_tabs'] = 'Basket Backtest'
+        app.run()
+        self.assertFalse(app.exception)
+        wanted = {'ATM-3', 'ATM-2', 'ATM-1', 'ATM', 'ATM+1', 'ATM+2', 'ATM+3'}
+        for side in ('ce', 'pe'):
+            selector = app.selectbox(key=f'basket_bt_{side}_NIFTY')
+            self.assertEqual(set(selector.options), wanted)
+            self.assertEqual(selector.value, 0)
+
     def test_recorded_expiry_filter_banknifty_lot_metadata_and_charges(self):
         self.expiry = self.days[-1]
         self.fixture(underlying='BANKNIFTY', cycle='MONTH', lot_size=40)

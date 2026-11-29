@@ -326,7 +326,7 @@ def _render_option_chain(root):
                  column_config=columns, key=table_key, on_select=on_strike_row, selection_mode='single-row')
     with st.expander('Quote coverage and change baselines'):
         st.write('The ladder includes ATM±10 slots or every strike observed for this expiry. '
-                 'A wider ladder does not create missing historical prices. '
+                 'Rolling ingestion defaults to ATM±3. Use the Data Lake backfill to add missing wing history. '
                  'Only 15:29/15:30 observations from the prior regular trading session qualify as closing baselines. '
                  'Calendar-derived and recorded expiry identities are kept separate.')
         st.dataframe(pd.DataFrame(chain.attrs['coverage']), hide_index=True, width='stretch')

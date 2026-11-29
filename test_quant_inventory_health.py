@@ -221,9 +221,9 @@ class InventoryHealthTests(unittest.TestCase):
                             query_windows=[dict(fromDate='2026-10-23',toDate='2026-10-30',end_exclusive=True)])
             return self.download(job,stage)
         result=run_sync(self.root,'NIFTY',latest=True,now='2026-10-30 10:00+05:30',downloader=download,check_credentials=False)
-        self.assertEqual(result['attempted'],7);self.assertEqual(result['committed'],1)
+        self.assertEqual(result['attempted'],15);self.assertEqual(result['committed'],1)
         failed=[o for o in result['outcomes'] if o['status']=='failed']
-        self.assertEqual(len(failed),6)
+        self.assertEqual(len(failed),14)
         self.assertTrue(all(o['provider_message']=='Recent expired contracts not available' and o['query_windows'] for o in failed))
         self.assertTrue(all('DH-905 — Recent expired contracts not available' in f for f in result['failures']))
         saved=json.loads((self.root/result['outcome_log']).read_text())
@@ -250,7 +250,7 @@ class InventoryHealthTests(unittest.TestCase):
         record=helper.download(job,stage)
         if job['dataset']=='options_rolling_1m':
             path=stage/record['path'];frame=pd.read_parquet(path)
-            offset={'ATM':0,'ATM-1':-50,'ATM+1':50}[job['meta']['moneyness']]
+            offset=50*int(job['meta']['moneyness'][3:] or '0')
             frame=frame.assign(oi=1000.,iv=20.,spot=24000.,strike=24000.+offset)
             frame.to_parquet(path,index=False)
             from step2_build_data_lake import digest
@@ -278,14 +278,14 @@ class InventoryHealthTests(unittest.TestCase):
             if job['meta']['instrument']=='NIFTY_CE_ATM_WEEK1':return dict(status='failed',error='DH-902')
             return self.download(job,stage)
         result=run_sync(self.root,'NIFTY',latest=True,now='2026-10-30 10:00+05:30',downloader=download,check_credentials=False)
-        self.assertEqual(result['committed'],6);self.assertEqual(len(result['outcomes']),7)
+        self.assertEqual(result['committed'],14);self.assertEqual(len(result['outcomes']),15)
         self.assertTrue(any(o['instrument']=='NIFTY_PE_ATM_WEEK1' and o['status']=='complete' for o in result['outcomes']))
         self.assertFalse(any(o['status']=='not attempted' for o in result['outcomes']))
 
     def test_authentication_stop_records_every_unattempted_stream(self):
         self.day('2026-10-28');self.f.ensure_audit();download=Mock(return_value=dict(status='failed',error='AUTH'))
         result=run_sync(self.root,'NIFTY',latest=True,now='2026-10-30 10:00+05:30',downloader=download,check_credentials=False)
-        self.assertEqual(download.call_count,1);self.assertEqual(sum(o['status']=='not attempted' for o in result['outcomes']),6)
+        self.assertEqual(download.call_count,1);self.assertEqual(sum(o['status']=='not attempted' for o in result['outcomes']),14)
         self.assertEqual(result['committed'],0);self.assertTrue(result['failures'])
 
     def test_partial_cached_tail_is_refetched_without_truncating_old_bounds(self):

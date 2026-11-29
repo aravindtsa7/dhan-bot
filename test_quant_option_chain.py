@@ -135,6 +135,26 @@ class OptionChainTests(unittest.TestCase):
         self.assertEqual(bars[['open', 'high', 'low', 'close', 'volume', 'oi']].iloc[0].tolist(),
                          [100., 107., 99., 106., 60., 1004.])
 
+    def test_replay_follows_fixed_strikes_out_to_atm_plus_and_minus_three(self):
+        for side, wing, direction in (('CE', 'ATM+3', -1), ('PE', 'ATM-3', 1)):
+            name, core = self.write_stream(side, 'ATM', 24500)
+            core.loc[2:, 'strike'] = 24500 + direction * 150
+            self.commit(name, core)
+            name, wide = self.write_stream(side, wing, 24500 - direction * 150)
+            wide.loc[1:, 'strike'] = 24500
+            self.commit(name, wide)
+
+        with QuantDataLake(self.root) as lake:
+            exp = lake.option_expiries('NIFTY').iloc[0]
+            history = lake.option_history('NIFTY', exp.expiry_date, '2025-01-02', '2025-01-03',
+                                          expiry_basis=exp.expiry_basis, strike=24500)
+        self.assertEqual(len(history), 20)
+        self.assertFalse(history.quote_conflict.any())
+        for side in ('CE', 'PE'):
+            bars = strike_replay(history, 24500, side, self.times[0], self.times[4], '5m')
+            self.assertTrue(bars.bar_complete.all())
+            self.assertEqual(bars.volume.tolist(), [60])
+
     def test_cursor_gaps_and_partial_buckets(self):
         name, frame = self.write_stream('CE', 'ATM', 24500)
         self.commit(name, frame.drop(index=2))

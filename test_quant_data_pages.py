@@ -411,8 +411,8 @@ class SyncResilienceTests(LakeFixture):
                 return dict(status='failed',error='DH-905',provider_message='')
             return self._download(job,stage)
         result=quant_data_sync.run_sync(self.root,'NIFTY OPTIONS',latest=True,now='2026-10-23 16:00+05:30',downloader=partial_fail,check_credentials=False)
-        self.assertEqual(result['attempted'],6)
-        self.assertEqual(result['committed'],5)
+        self.assertEqual(result['attempted'],14)
+        self.assertEqual(result['committed'],13)
         self.assertFalse(any('Remaining requests stopped' in f for f in result['failures']))
         self.assertTrue(any('DH-905 — Dhan rejected the request parameters' in f for f in result['failures']))
         self.assertFalse(any('provider description unavailable' in f for f in result['failures']))
@@ -496,7 +496,7 @@ class SyncResilienceTests(LakeFixture):
             t.join(timeout=5)
         self.assertEqual(spot_res['committed'],1)
         self.assertFalse(spot_res['failures'])
-        self.assertEqual(opt_res['committed'],6)
+        self.assertEqual(opt_res['committed'],14)
         self.assertFalse(opt_res['failures'])
 
 

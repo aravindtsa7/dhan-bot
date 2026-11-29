@@ -9,6 +9,7 @@ import streamlit as st
 
 import quant_ce_pe_basket as basket
 import quant_manual_options as manual
+from quant_lake import rolling_moneyness
 from quant_paper_ui import _manual_quotes, rupees
 from quant_publication import PublicationBusyError
 from quant_run_data import lake_cache_signature
@@ -288,13 +289,11 @@ def _render_backtest(lake_root):
         entries = st.columns(2)
         entry = entries[0].time_input('Entry Time', time(9, 20), step=timedelta(minutes=1), key='basket_bt_entry')
         exit_at = entries[1].time_input('EOD Exit Time', time(15, 15), step=timedelta(minutes=1), key='basket_bt_exit')
-        ce_choices = sorted(value for value in offsets['CE'] if value >= 0)
-        pe_choices = sorted((value for value in offsets['PE'] if value <= 0), reverse=True)
+        ce_choices = sorted(offsets['CE'], key=lambda offset: (abs(offset), -offset))
+        pe_choices = sorted(offsets['PE'], key=lambda offset: (abs(offset), offset))
         a, b, c = st.columns(3)
-        ce = a.selectbox('CE Offset (ATM+n)', ce_choices, key=f'basket_bt_ce_{underlying}',
-                         format_func=lambda value: f'ATM{value:+}' if value else 'ATM')
-        pe = b.selectbox('PE Offset (ATM-n)', pe_choices, key=f'basket_bt_pe_{underlying}',
-                         format_func=lambda value: f'ATM{value:+}' if value else 'ATM')
+        ce = a.selectbox('CE Offset', ce_choices, key=f'basket_bt_ce_{underlying}', format_func=rolling_moneyness)
+        pe = b.selectbox('PE Offset', pe_choices, key=f'basket_bt_pe_{underlying}', format_func=rolling_moneyness)
         lots = c.number_input('Lots', min_value=1, value=1, step=1, key='basket_bt_lots')
         a, b = st.columns(2)
         target = a.number_input('Target Profit (₹)', min_value=0.01, value=500.0, step=50.0, key='basket_bt_target')

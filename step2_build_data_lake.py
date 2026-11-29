@@ -25,9 +25,27 @@ import requests
 from dotenv import load_dotenv, set_key
 import pyotp
 from step1_health_check import error_code, unwrap, new_access_token, AUTH_CODES, CheckError
-from quant_lake import QuantDataLake, summary, ROOT, IST
+from quant_lake import (QuantDataLake, summary, ROOT, IST, ROLLING_OPTION_OFFSETS,
+                        rolling_moneyness, uncovered_date_ranges)
 
 FIELDS=['open','high','low','close','volume','oi','iv','spot','strike']
+
+
+def rolling_option_specs(meta, offsets=ROLLING_OPTION_OFFSETS):
+    exchange = 'NSE_FNO' if meta['instrument'] == 'NIFTY' else 'BSE_FNO'
+    sid = meta['security_id']
+    for side in ('CE', 'PE'):
+        for offset in offsets:
+            strike = rolling_moneyness(offset)
+            opt = dict(meta, instrument=f"{meta['instrument']}_{side}_{strike}_WEEK1", option_type=side,
+                       moneyness=strike, expiry_flag='WEEK', expiry_code=1, underlying_security_id=sid,
+                       underlying_exchange_segment='IDX_I', exchange_segment=exchange, instrument_type='OPTIDX')
+            payload = dict(securityId=int(sid), exchangeSegment=exchange, instrument='OPTIDX', interval=1,
+                           expiryFlag='WEEK', expiryCode=1, strike=strike,
+                           drvOptionType='CALL' if side == 'CE' else 'PUT', requiredData=FIELDS)
+            yield dict(dataset='options_rolling_1m', meta=opt, endpoint='/charts/rollingoption', payload=payload)
+
+
 MASTER_URL='https://images.dhan.co/api-data/api-scrip-master-detailed.csv'
 ENV_FILE=Path(__file__).with_name('.env')
 
@@ -114,7 +132,7 @@ class API:
     def __init__(self):
         load_dotenv(ENV_FILE,override=True)
         logging.disable(logging.CRITICAL)
-        self.session=requests.Session();self.last=0;self.refreshes=0;self.calls=0
+        self.session=requests.Session();self.last=0;self.retry_after=0;self.refreshes=0;self.calls=0
         self.rate_lock=threading.Lock()
         self.auth_lock=threading.Lock()
         self.session.headers.update({'access-token':os.getenv('DHAN_ACCESS_TOKEN',''),
@@ -125,7 +143,8 @@ class API:
         min_gap=0.55 if endpoint=='/charts/rollingoption' else 0.35
         for attempt in range(7):
             with self.rate_lock:
-                time.sleep(max(0,min_gap-(time.monotonic()-self.last)))
+                earliest=max(self.last+min_gap,getattr(self,'retry_after',0))
+                time.sleep(max(0,earliest-time.monotonic()))
                 self.last=time.monotonic();self.calls+=1
             try:
                 headers=dict(self.session.headers)
@@ -162,10 +181,13 @@ class API:
                         detail='Authentication failed after token refresh' if refreshes>=1 else None
                         raise provider_error(code or f'HTTP-{r.status_code}',body,headers,detail)
                 if r.status_code==429 or r.status_code>=500 or code in ('DH-904','DH-908','DH-909','800','805'):
-                    if attempt==6: raise provider_error(code or f'HTTP-{r.status_code}',body,headers)
                     try: retry=float(r.headers.get('Retry-After','0'))
                     except ValueError: retry=0
                     delay=min(60,max(retry,2**attempt+random.random()))
+                    if r.status_code==429 or code=='DH-904':
+                        with self.rate_lock:
+                            self.retry_after=max(getattr(self,'retry_after',0),time.monotonic()+delay)
+                    if attempt==6: raise provider_error(code or f'HTTP-{r.status_code}',body,headers)
                     print(f'  retry {attempt+1}/6 after {delay:.1f}s ({code or r.status_code})',flush=True)
                     time.sleep(delay);continue
                 if not r.ok: raise provider_error(code or f'HTTP-{r.status_code}',body,headers)
@@ -277,10 +299,13 @@ def normalize(data,meta,start,end,daily=False):
     if not np.isfinite(df.to_numpy(dtype=float)).all(): raise ValueError('Nonfinite/null numeric values')
     df['timestamp']=pd.to_datetime(df.timestamp,unit='s',utc=True).dt.tz_convert(IST)
     exact=int(df.duplicated().sum());df=df.drop_duplicates()
-    conflicting=df.timestamp.duplicated(keep=False)
+    # The stream fixes the underlying, expiry selection and option side. The
+    # numeric strike distinguishes contracts even within the same minute.
+    identity=['timestamp','strike'] if meta.get('option_type') else ['timestamp']
+    conflicting=df.duplicated(subset=identity,keep=False)
     conflicts=df[conflicting].assign(rejection_reason='conflicting_duplicate_timestamp')
     df=df[~conflicting].copy()
-    df=df.sort_values('timestamp')
+    df=df.sort_values(identity)
     inside=(df.timestamp.dt.date>=start)&(df.timestamp.dt.date<end)
     outside=int((~inside).sum());df=df[inside].copy()
     quality={'received':n,'exact_duplicates':exact,'outside_request':outside}
@@ -405,21 +430,24 @@ class Builder:
                          fromDate=str(a),toDate=str(b))
             self.chunk('spot_1m',meta,a,b,'/charts/intraday',payload)
 
-    def options(self,meta,wing=1):
+    def options(self,meta,wing=max(ROLLING_OPTION_OFFSETS)):
         if not 1 <= wing <= 10:
             raise ValueError('Index option wing must be between 1 and 10')
         jobs=[]
-        for side in ['CE','PE']:
-            for strike in ['ATM'] + [f'ATM{offset:+d}' for offset in range(-wing, wing+1) if offset]:
-                opt=dict(meta,instrument=f"{meta['instrument']}_{side}_{strike}_WEEK1",option_type=side,
-                         moneyness=strike,expiry_flag='WEEK',expiry_code=1,
-                         underlying_security_id=meta['security_id'],underlying_exchange_segment='IDX_I',
-                         exchange_segment='NSE_FNO' if meta['security_id']=='13' else 'BSE_FNO',instrument_type='OPTIDX')
-                for a,b in windows(self.start,self.end):
-                    payload=dict(securityId=int(meta['security_id']),exchangeSegment='NSE_FNO' if meta['security_id']=='13' else 'BSE_FNO',
-                        instrument='OPTIDX',interval=1,expiryFlag='WEEK',expiryCode=1,strike=strike,
-                        drvOptionType='CALL' if side=='CE' else 'PUT',requiredData=FIELDS,fromDate=str(a),toDate=str(b))
-                    jobs.append(('options_rolling_1m',opt,a,b,'/charts/rollingoption',payload))
+        occupied={}
+        for record in self.manifest['chunks'].values():
+            if (record['dataset']=='options_rolling_1m' and record['start']<str(self.end)
+                    and record['end']>str(self.start)):
+                occupied.setdefault(record['instrument'], []).append(
+                    (date.fromisoformat(record['start']),date.fromisoformat(record['end'])))
+        for spec in rolling_option_specs(meta, range(-wing, wing+1)):
+            existing=occupied.get(spec['meta']['instrument'], [])
+            spans=[(a,b) for a,b in existing if self.start<=a and b<=self.end]
+            for a,b in uncovered_date_ranges(self.start,self.end,existing):
+                spans.extend(windows(a,b))
+            for a,b in sorted(spans):
+                payload=dict(spec['payload'],fromDate=str(a),toDate=str(b))
+                jobs.append((spec['dataset'],spec['meta'],a,b,spec['endpoint'],payload))
         with ThreadPoolExecutor(max_workers=12) as pool:
             list(pool.map(lambda job:self.chunk(*job),jobs))
 
@@ -453,7 +481,7 @@ def main():
     p.add_argument('--start',default='2025-01-01');p.add_argument('--end',default=datetime.now(ZoneInfo(IST)).date().isoformat())
     p.add_argument('--root',type=Path,default=ROOT);p.add_argument('--summary-only',action='store_true')
     p.add_argument('--only',choices=['all','spot','options','mcx'],default='all')
-    p.add_argument('--option-wing','--max-wing-steps',dest='option_wing',type=int,choices=range(1,11),default=1,
+    p.add_argument('--option-wing','--max-wing-steps',dest='option_wing',type=int,choices=range(1,11),default=max(ROLLING_OPTION_OFFSETS),
                    help='Fetch ATM plus this many strikes on each side; use 10 for the full index ladder')
     args=p.parse_args();start=date.fromisoformat(args.start);end=date.fromisoformat(args.end)
     if start<date(2025,1,1) or end<=start or end>datetime.now(ZoneInfo(IST)).date():
