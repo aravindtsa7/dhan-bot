@@ -12,6 +12,7 @@ from streamlit.testing.v1 import AppTest
 
 import quant_ce_pe_basket as basket
 import quant_manual_options as manual
+from quant_publication import PublicationBusyError
 
 MASTER = """SEM_EXM_EXCH_ID,SEM_INSTRUMENT_NAME,SEM_SMST_SECURITY_ID,SEM_TRADING_SYMBOL,SEM_LOT_UNITS,SEM_EXPIRY_DATE,SEM_STRIKE_PRICE,SEM_OPTION_TYPE
 NSE,OPTIDX,101,NIFTY-Dec2099-24000-PE,65,2099-12-03,24000,PE
@@ -394,6 +395,37 @@ class BasketTests(unittest.TestCase):
         self.assertFalse(app.exception)
         self.assertEqual(basket.load_baskets(self.root)[0]['exit_reason'], 'TARGET_PROFIT_HIT')
         self.broker.assert_not_called()
+
+    def test_monitor_holds_matching_marks_during_a_timeout_and_busy_ledger(self):
+        opened = self.enter(target_profit_inr=5000)
+        with_marks = basket.load_baskets(self.root, quotes=TARGET)
+        unavailable = basket.load_baskets(self.root, quotes={})
+        changed = basket.load_baskets(self.root, quotes={})
+        changed[0]['legs']['PE']['quantity'] = 0
+        closed = basket.close_basket(opened['id'], root=self.root, quotes=ENTRY)
+        app = AppTest.from_string('from pathlib import Path\nimport streamlit as st\n'
+                                  'from quant_ce_pe_basket_ui import _monitor_snapshot\n'
+                                  f'st.session_state.observed = _monitor_snapshot(Path({str(self.root)!r}))')
+        with patch.object(basket, 'load_baskets', side_effect=[with_marks, unavailable, PublicationBusyError('busy'),
+                                                              changed, [closed]]):
+            app.run()
+            rows, issue = app.session_state.observed
+            self.assertIsNone(issue)
+            self.assertEqual(rows[0]['net_mtm'], 650)
+            app.run()
+            rows, issue = app.session_state.observed
+            self.assertTrue(rows[0]['held_marks'])
+            self.assertEqual((rows[0]['net_mtm'], rows[0]['leg_marks']['PE']['ltp']), (650, 180))
+            app.run()
+            rows, issue = app.session_state.observed
+            self.assertEqual(rows[0]['id'], opened['id'])
+            self.assertIn('Ledger busy', issue)
+            app.run()
+            rows, _ = app.session_state.observed
+            self.assertNotIn('net_mtm', rows[0])
+            app.run()
+            self.assertEqual(app.session_state.observed[0][0]['status'], 'CLOSED')
+        self.assertFalse(app.exception)
 
 
 class BasketBacktestTests(unittest.TestCase):

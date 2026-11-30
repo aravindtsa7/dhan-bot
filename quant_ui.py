@@ -480,24 +480,26 @@ with st.sidebar:
     st.radio('Navigation', PAGES, key='page', format_func=lambda v: f'{icons[v]}   {v}', label_visibility='collapsed')
     html('<div class="sidebar-footer"><span class="positive dot">LOCAL WORKSPACE</span><p>Historical research<br>Asia/Kolkata · IST</p></div>')
 
-with st.container(key='topbar'):
-    a, b, c = st.columns([6, 1.35, 1.55], vertical_alignment='center')
-    with a: search = st.text_input('Search', placeholder='Search datasets, strategies, or runs...', label_visibility='collapsed', key='search')
-    if st.session_state.page not in ('Data Lake', 'Data Quality'):
-        with b: html(f'<div class="lake-badge">● &nbsp; {"LOCAL LAKE" if data["available"] else "EMPTY LAKE"}</div>')
-        with c: html('<div class="profile"><span>AR</span><div>Researcher<small>Local workspace</small></div></div>')
-
 page = st.session_state.page
+search = ''
+if page != 'CE-PE Basket':
+    with st.container(key='topbar'):
+        a, b, c = st.columns([6, 1.35, 1.55], vertical_alignment='center')
+        with a: search = st.text_input('Search', placeholder='Search datasets, strategies, or runs...', label_visibility='collapsed', key='search')
+        if page not in ('Data Lake', 'Data Quality'):
+            with b: html(f'<div class="lake-badge">● &nbsp; {"LOCAL LAKE" if data["available"] else "EMPTY LAKE"}</div>')
+            with c: html('<div class="profile"><span>AR</span><div>Researcher<small>Local workspace</small></div></div>')
+
 titles = {'Overview': ('Workspace Overview', 'Indian markets • Research at a glance'),
           'Data Lake': ('Data Lab — Historical 1m Inventory & Backfill Engine', 'Manage 1-minute Parquet archives, sync completed sessions, or backfill rolling option strikes through ATM±3.'),
           'Data Quality': ('Data Quality — Audit Inspector', 'Audit evidence · Quarantine & repair provenance'),
           'Backtests': ('Research & Backtest', 'Indian index options • Historical simulation'),
           'Reports': ('Research Reports', 'Saved runs • Trade ledgers & equity'),
           'Live Paper Trading': ('Live Paper Trading', 'Saved strategies • Virtual execution & monitoring'),
-          'CE-PE Basket': ('CE-PE Basket', 'Paired option entry • Combined profit and loss exits'),
           'MCX Options': ('MCX Options', 'Commodity option tickets • Automatic target and stop exits')}
-title, subtitle = titles[page]
-html(f'<div class="page-heading"><div class="eyebrow">01 / DARK TERMINAL</div><h1>{title}</h1><p>{subtitle}</p></div>')
+if page in titles:
+    title, subtitle = titles[page]
+    html(f'<div class="page-heading"><div class="eyebrow">01 / DARK TERMINAL</div><h1>{title}</h1><p>{subtitle}</p></div>')
 
 tickers = []
 for code, label in [('NIFTY','NIFTY 50'),('BANKNIFTY','BANKNIFTY'),('SENSEX','SENSEX')]:
@@ -508,7 +510,7 @@ for code, label in [('NIFTY','NIFTY 50'),('BANKNIFTY','BANKNIFTY'),('SENSEX','SE
         change = f'{pct:+.2f}%' if pct is not None else '—'
         tickers.append(f'<span class="ticker" title="Historical lake close · {escape(market["asof"])}"><b>{label}</b> {market["price"]:,.2f} <em class="{color}">{change}</em></span>')
     else: tickers.append(f'<span class="ticker"><b>{label}</b> · <em>No data</em></span>')
-if page not in ('Data Lake','Data Quality'):
+if page not in ('Data Lake', 'Data Quality', 'CE-PE Basket'):
     html('<div class="ticker-bar">'+''.join(tickers)+'<span class="ticker-pills"><i>DhanHQ</i><i>Parquet</i><i>IST</i><small>Historical close</small></span></div>')
 
 notice = st.session_state.pop('notice', None)
