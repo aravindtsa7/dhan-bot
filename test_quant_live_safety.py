@@ -1,9 +1,10 @@
-"""Regression tests for failure evidence, IPv4 and durable live-order intent."""
+"""Failure injection for LIVE entry, exit recovery and position attribution."""
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import socket
 from threading import Event
+import time
 from time import sleep
 from uuid import uuid4
 from unittest.mock import patch
@@ -16,6 +17,21 @@ from quant_dhan_auth import credentials, refresh_access_token
 from quant_dhan_http import IPv4Connection
 from quant_mcx_options import MCX_LEDGER
 from quant_publication import publication_lock
+
+
+START = datetime(2026, 12, 8, 10, tzinfo=manual.IST)
+
+
+@pytest.fixture(autouse=True)
+def live_environment():
+    with patch.object(manual, 'time', wraps=time) as clock, patch.object(basket, 'time', clock), \
+            patch.object(basket, 'basket_monitor_status', return_value=(True, None)), \
+            patch.object(basket, 'basket_monitor_heartbeat', side_effect=lambda root: manual.time.time()), \
+            patch.object(manual, '_broker_order_book', return_value=[]), \
+            patch.object(manual, '_fresh_entry_quotes', side_effect=lambda keys: dict.fromkeys(keys, 100)):
+        clock.time.return_value = START.timestamp()
+        clock.monotonic.side_effect = clock.time
+        yield clock
 
 
 def contract(segment, side='CE'):
@@ -145,3 +161,292 @@ def test_dotenv_reloads_and_refreshes_without_changing_process_token(tmp_path, m
         assert refresh_access_token('client', 'external', path) == 'refreshed'
         assert credentials(path) == ('client', 'refreshed')
         issue.assert_called_once()
+
+
+def _fill(order_id, qty, status='TRADED'):
+    return dict(orderId=order_id, orderStatus=status, filledQty=qty, averageTradedPrice=100)
+
+
+def _holding(sid, qty):
+    return dict(securityId=sid, exchangeSegment='NSE_FNO', productType='INTRADAY', netQty=qty)
+
+
+@pytest.fixture(params=['manual', 'basket'])
+def execution(request, tmp_path):
+    is_basket = request.param == 'basket'
+
+    def resolve(name, expiry, strike, side, *args, **kwargs):
+        return dict(contract('NSE_FNO', side), lot_size=65)
+
+    def buy():
+        if is_basket:
+            return basket.enter_ce_pe_basket('NIFTY', '2099-12-01', 24000, 24000, mode='LIVE',
+                                             live_confirmed=True, root=tmp_path, resolve_contract=resolve)
+        return manual.place_manual_option_order(resolve(None, None, None, 'CE'), mode='LIVE',
+                                                live_confirmed=True, root=tmp_path)
+
+    def sell(ticket):
+        if is_basket:
+            return basket.close_basket(ticket['id'], root=tmp_path, live_confirmed=True)
+        return manual.exit_manual_position(ticket['id'], root=tmp_path, live_confirmed=True)
+
+    def tick():
+        if is_basket:
+            basket.evaluate_and_manage_baskets(tmp_path, quotes={})
+            return basket.load_baskets(tmp_path)[0]['legs']['CE']
+        manual.evaluate_and_manage_manual_positions(tmp_path, quotes={})
+        return manual.load_manual_positions(tmp_path)[0]
+
+    def saved():
+        path = tmp_path / (basket.FILE if is_basket else manual.POSITIONS)
+        record, = json.loads(path.read_text(encoding='utf-8'))
+        return record['legs']['CE'] if is_basket else record
+
+    return buy, sell, tick, saved
+
+
+@pytest.mark.parametrize('cumulative', [35, 65], ids=['partial-cancel', 'fill-wins-cancel-race'])
+def test_pending_exit_recovery_checks_terminal_fill_before_replacement(execution, live_environment, cumulative):
+    buy, sell, tick, saved = execution
+    ce_sells, cancellation = [], []
+    final_status = None
+    net_ce = 65
+
+    def broker(method, path, client, token, payload=None):
+        if path == '/positions':
+            return 200, [_holding('100', net_ce), _holding('101', 65)]
+        if method == 'DELETE':
+            assert path == '/orders/ce-first'
+            assert saved()['exit_orders'][0]['cancel_requested_at'] == live_environment.time.return_value
+            cancellation.append(path)
+            return (409, {'errorMessage': 'Already filled'}) if cumulative == 65 else (202, {})
+        if path == '/orders/ce-first':
+            if final_status is None:
+                return 200, _fill('ce-first', 10, 'PARTIALLY_FILLED')
+            if final_status == 'INCOMPLETE':
+                return 200, dict(orderId='ce-first', orderStatus='CANCELLED')
+            return 200, _fill('ce-first', cumulative, final_status)
+        sid = payload['securityId']
+        if payload['transactionType'] == 'BUY':
+            return 200, _fill(f'buy-{sid}', 65)
+        if sid == '101':
+            return 200, _fill('pe-sell', 65)
+        ce_sells.append(payload['quantity'])
+        if len(ce_sells) == 1:
+            return 200, dict(orderId='ce-first', orderStatus='PENDING')
+        assert saved()['exit_orders'][0]['filled_qty'] == cumulative
+        assert saved()['exit_orders'][0]['status'] == 'CANCELLED'
+        return 200, _fill('ce-replacement', 65 - cumulative)
+
+    with patch.object(manual, '_credentials', return_value=('client', 'token')), patch.object(
+            manual, '_request', side_effect=broker):
+        sell(buy())
+        pending, = saved()['exit_orders']
+        assert pending['submission_outcome'] == 'BROKER_ORDER_KNOWN'
+        assert pending['pending_deadline_at'] == START.timestamp() + manual.EXIT_PENDING_TIMEOUT
+        assert pending['reconciliation_deadline_at'] > pending['pending_deadline_at']
+        live_environment.time.return_value = pending['pending_deadline_at']
+        tick()
+        assert cancellation == ['/orders/ce-first']
+        assert ce_sells == [65]
+        final_status = 'INCOMPLETE'
+        live_environment.time.return_value += manual.AUTO_RETRY_SECONDS
+        still_open = tick()
+        assert still_open['exit_orders'][0]['filled_qty'] == 10
+        assert ce_sells == [65]
+        final_status = 'TRADED' if cumulative == 65 else 'CANCELLED'
+        net_ce = 65 - cumulative
+        live_environment.time.return_value += manual.AUTO_RETRY_SECONDS
+        if net_ce:
+            competing = dict(_holding('100', net_ce), orderStatus='PENDING')
+            with patch.object(manual, '_broker_order_book', return_value=[competing]):
+                blocked = tick()
+            assert blocked['reconciliation_status'] == manual.RECONCILIATION_REQUIRED
+            assert ce_sells == [65]
+            live_environment.time.return_value += manual.AUTO_RETRY_SECONDS
+        assert tick()['quantity'] == 0
+    assert len(cancellation) == 1
+    assert ce_sells == ([65] if cumulative == 65 else [65, 30])
+
+
+@pytest.mark.parametrize('known', [True, False], ids=['never-confirmed-cancel', 'unknown-post'])
+def test_unverified_exit_exhausts_recovery_and_never_replaces(execution, live_environment, known):
+    buy, sell, tick, saved = execution
+    ce_sells, cancels = [], []
+
+    def broker(method, path, client, token, payload=None):
+        if path == '/positions':
+            return 200, [_holding('100', 65), _holding('101', 65)]
+        if method == 'DELETE':
+            cancels.append(path)
+            return 202, {}
+        if method == 'GET':
+            if known:
+                return 200, dict(orderId='ce-first', orderStatus='PENDING', filledQty=0)
+            assert path.startswith('/orders/external/')
+            return 404, {'errorMessage': 'Order not visible'}
+        sid = payload['securityId']
+        if payload['transactionType'] == 'BUY' or sid == '101':
+            return 200, _fill(f"{payload['transactionType']}-{sid}", 65)
+        ce_sells.append(payload['quantity'])
+        return ((200, dict(orderId='ce-first', orderStatus='PENDING')) if known else
+                (None, {'error': 'Timeout'}))
+
+    with patch.object(manual, '_credentials', return_value=('client', 'token')), patch.object(
+            manual, '_request', side_effect=broker):
+        sell(buy())
+        first, = saved()['exit_orders']
+        live_environment.time.return_value = first['pending_deadline_at']
+        tick()
+        live_environment.time.return_value = first['reconciliation_deadline_at']
+        order, = tick()['exit_orders']
+        text = manual.RECOVERY_EXHAUSTED if known else manual.MANUAL_INTERVENTION_REQUIRED
+        assert order['recovery_alert'].startswith(text)
+        assert ce_sells == [65]
+        assert cancels == (['/orders/ce-first'] if known else [])
+
+
+def test_positive_deficit_reattributes_only_verified_external_sale(execution, live_environment):
+    buy, sell, tick, saved = execution
+    ce_sells = []
+
+    def trade(order_id, trade_id, side, qty, at):
+        return dict(_holding('100', 0), orderId=order_id, exchangeTradeId=trade_id,
+                    transactionType=side, tradedQuantity=qty, exchangeTime=at.isoformat())
+
+    def broker(method, path, client, token, payload=None):
+        if path == '/positions':
+            return 200, [_holding('100', 30), _holding('101', 65)]
+        if path == '/trades':
+            return 200, [trade('buy-100', 'entry-trade', 'BUY', 65, START),
+                         trade('external-sell', 'external-trade', 'SELL', 35, START + timedelta(seconds=1))]
+        sid = payload['securityId']
+        if payload['transactionType'] == 'BUY':
+            return 200, _fill(f'buy-{sid}', 65)
+        if sid == '100':
+            ce_sells.append(payload['quantity'])
+        return 200, _fill(f'sell-{sid}', payload['quantity'])
+
+    with patch.object(manual, '_credentials', return_value=('client', 'token')), patch.object(
+            manual, '_request', side_effect=broker):
+        ticket = buy()
+        live_environment.time.return_value += 2
+        sell(ticket)
+    leg = saved()
+    assert ce_sells == [30]
+    assert leg['quantity'] == 0
+    assert leg['external_closed_qty'] == 35
+    assert leg['reconciliation_status'] == manual.PARTIAL_EXTERNAL_EXIT
+    assert leg['external_reconciliation']['trade_ids'] == ['external-trade']
+
+
+def test_positive_deficit_is_not_allocated_between_two_local_owners(tmp_path):
+    posted = []
+
+    def broker(method, path, client, token, payload=None):
+        if path == '/positions':
+            return 200, [_holding('100', 30)]
+        assert method == 'POST' and payload['transactionType'] == 'BUY'
+        posted.append(payload)
+        return 200, _fill(f'buy-{len(posted)}', 65)
+
+    with patch.object(manual, '_credentials', return_value=('client', 'token')), patch.object(
+            manual, '_request', side_effect=broker):
+        contract_spec = dict(contract('NSE_FNO'), lot_size=65)
+        first = manual.place_manual_option_order(contract_spec, root=tmp_path, mode='LIVE', live_confirmed=True)
+        manual.place_manual_option_order(contract_spec, root=tmp_path, mode='LIVE', live_confirmed=True)
+        with pytest.raises(ValueError, match='RECONCILIATION_REQUIRED'):
+            manual.exit_manual_position(first['id'], root=tmp_path, live_confirmed=True)
+    assert len(posted) == 2
+    assert [p['quantity'] for p in manual.load_manual_positions(tmp_path)] == [65, 65]
+
+
+def test_single_empty_position_snapshot_never_marks_basket_closed(tmp_path, live_environment):
+    positions = iter(([], [_holding('100', 65), _holding('101', 65)]))
+
+    def broker(method, path, client, token, payload=None):
+        if path == '/positions':
+            return 200, next(positions)
+        assert method == 'POST' and payload['transactionType'] == 'BUY'
+        return 200, _fill(f"buy-{payload['securityId']}", 65)
+
+    with patch.object(manual, '_credentials', return_value=('client', 'token')), patch.object(
+            manual, '_request', side_effect=broker):
+        basket.enter_ce_pe_basket('NIFTY', '2099-12-01', 24000, 24000, mode='LIVE', live_confirmed=True,
+                                 root=tmp_path, resolve_contract=lambda name, expiry, strike, side, *a, **kw:
+                                 dict(contract('NSE_FNO', side), lot_size=65))
+        first, = basket.evaluate_and_manage_baskets(tmp_path, quotes={})
+        assert first['status'] == 'ACTIVE' and first['exit_reason'] is None
+        assert 'RECONCILIATION_REQUIRED' in first['error']
+        assert 'unresolved issue' in basket.live_risk_issue(tmp_path, 'client')
+        live_environment.time.return_value += basket.EXIT_RETRY_DELAY
+        second, = basket.evaluate_and_manage_baskets(tmp_path, quotes={})
+    assert second['status'] == 'ACTIVE' and second['error'] is None
+    assert 'missing or stale quotes' in basket.live_risk_issue(tmp_path, 'client')
+
+
+def test_live_gate_rejects_cutoff_stopped_watcher_missing_quotes_and_broker_orders(execution, live_environment):
+    buy, sell, _, _ = execution
+    posts = []
+
+    def broker(method, path, client, token, payload=None):
+        if path == '/positions':
+            return 200, [_holding('100', 65), _holding('101', 65)]
+        posts.append(payload['transactionType'])
+        return 200, _fill(f"{payload['transactionType']}-{payload['securityId']}", 65)
+
+    with patch.object(manual, '_credentials', return_value=('client', 'token')), patch.object(
+            manual, '_request', side_effect=broker):
+        ticket = buy()
+        live_environment.time.return_value = START.replace(hour=15, minute=16).timestamp()
+        with pytest.raises(ValueError, match='15:15 IST EOD cutoff'):
+            buy()
+        live_environment.time.return_value = START.timestamp()
+        with patch.object(basket, 'basket_monitor_heartbeat', return_value=START.timestamp()-60):
+            with pytest.raises(ValueError, match='heartbeat is stale'):
+                buy()
+        with patch.object(manual, '_fresh_entry_quotes', return_value={}):
+            with pytest.raises(ValueError, match='fresh broker quotes'):
+                buy()
+        with patch.object(manual, '_broker_order_book', return_value=[{'orderStatus': 'PART_TRADED'}]):
+            with pytest.raises(ValueError, match='unresolved broker order'):
+                buy()
+        with patch.object(basket, 'basket_monitor_status', return_value=(False, None)):
+            with pytest.raises(ValueError, match='watcher is stopped'):
+                buy()
+            live_environment.time.return_value = START.replace(hour=15, minute=16).timestamp()
+            submitted = list(posts)
+            sell(ticket)
+    assert submitted and set(submitted) == {'BUY'}
+    assert posts[len(submitted):] == ['SELL'] * len(submitted)
+
+
+def test_live_gate_ignores_caller_price_and_rejects_stale_broker_trade(tmp_path):
+    stale = (START - timedelta(seconds=31)).isoformat()
+    packet = {'data': {'NSE_FNO': {'100': {'last_price': 100, 'last_trade_time': stale}}}}
+    with patch.object(manual, '_credentials', return_value=('client', 'token')), patch.object(
+            manual, '_fresh_entry_quotes', side_effect=lambda keys: manual.fetch_market_ltps(keys, fresh_only=True)), \
+            patch.object(manual, '_request', return_value=(200, packet)) as send:
+        with pytest.raises(ValueError, match='fresh broker quotes'):
+            manual.place_manual_option_order(contract('NSE_FNO'), root=tmp_path, mode='LIVE',
+                                             live_confirmed=True, ltp=101)
+    send.assert_called_once_with('POST', '/marketfeed/quote', 'client', 'token', {'NSE_FNO': [100]})
+    assert not (tmp_path / manual.POSITIONS).exists()
+
+
+def test_live_gate_checks_unresolved_ownership_across_equity_and_mcx(tmp_path):
+    with patch.object(manual, '_credentials', return_value=('client', 'token')), patch.object(
+            manual, '_request', return_value=(200, dict(orderId='pending-equity', orderStatus='PENDING'))) as send:
+        manual.place_manual_option_order(contract('NSE_FNO'), root=tmp_path, mode='LIVE', live_confirmed=True)
+        with pytest.raises(ValueError, match='unresolved LIVE buy or sell'):
+            manual.place_manual_option_order(contract('MCX_COMM'), root=tmp_path, ledger=MCX_LEDGER,
+                                             mode='LIVE', live_confirmed=True)
+    assert send.call_count == 1
+    assert not (tmp_path / MCX_LEDGER.positions).exists()
+
+
+def test_mcx_entry_session_checks_morning_and_evening_holidays(tmp_path, live_environment):
+    for month, day, hour, allowed in ((1, 1, 10, True), (1, 1, 17, False),
+                                      (12, 25, 18, False), (11, 24, 10, False), (11, 24, 17, True)):
+        live_environment.time.return_value = START.replace(month=month, day=day, hour=hour).timestamp()
+        assert (manual.live_entry_issue(tmp_path, ('MCX_COMM',)) is None) == allowed

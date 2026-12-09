@@ -1,13 +1,15 @@
 """Paper-room accounting, freshness and Streamlit integration, without broker access."""
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import pandas as pd
 from streamlit.testing.v1 import AppTest
-from quant_paper_ui import load_room, pnl_row, TRADE_COLUMNS
+from quant_paper_ui import load_room, pnl_row
 
 
 def iso(at):
@@ -17,11 +19,9 @@ def iso(at):
 class PaperRoomTests(unittest.TestCase):
     def setUp(self):
         self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.now = datetime.now(timezone.utc).timestamp()
-
-    def tearDown(self):
-        self.tmp.cleanup()
 
     def save(self, name, data):
         (self.root / name).write_text(json.dumps(data), encoding='utf-8')
@@ -157,13 +157,21 @@ class PaperRoomTests(unittest.TestCase):
         self.assertEqual({m.label:m.value for m in app.metric}['Closed win rate'], 'N/A')
 
     def test_full_quant_ui_has_sidebar_and_paper_page(self):
-        app = AppTest.from_file(str(Path(__file__).with_name('quant_ui.py')), default_timeout=60).run()
-        self.assertFalse(app.exception)
-        self.assertEqual(len(app.tabs), 0)
-        self.assertEqual(app.radio(key='page').value, 'Backtests')
-        app.radio(key='page').set_value('Live Paper Trading').run()
-        self.assertFalse(app.exception)
-        self.assertIn('Paper trades executed', [m.label for m in app.metric])
+        from quant_ce_pe_basket import stop_basket_monitor
+
+        self.fixture()
+        self.addCleanup(stop_basket_monitor, self.root)
+        with patch.dict(os.environ, {'QUANT_TRADING_ROOT': str(self.root), 'QUANT_UI_OFFLINE': '1'}), \
+                patch('quant_lake.ROOT', self.root / 'lake'), \
+                patch('quant_backtester.OUT', self.root / 'backtests'), \
+                patch('quant_terminal.saved_strategy_path', return_value=self.root / 'strategies.json'):
+            app = AppTest.from_file(str(Path(__file__).with_name('quant_ui.py')), default_timeout=60).run()
+            self.assertFalse(app.exception)
+            self.assertEqual(len(app.tabs), 0)
+            self.assertEqual(app.radio(key='page').value, 'Backtests')
+            app.radio(key='page').set_value('Live Paper Trading').run()
+            self.assertFalse(app.exception)
+            self.assertEqual({m.label: m.value for m in app.metric}['Paper trades executed'], '4')
 
 
 if __name__ == '__main__':

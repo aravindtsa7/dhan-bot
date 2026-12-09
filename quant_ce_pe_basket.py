@@ -22,8 +22,8 @@ SIDES = ('PE', 'CE')
 DONE = {'CLOSED', 'FAILED'}
 ENTRY_FILL_GRACE = 15
 EXIT_RETRY_DELAY = 5
-EXIT_ATTEMPTS = 3
-EXIT_PENDING_TIMEOUT = 30
+EXIT_ATTEMPTS = manual.MAX_AUTO_ATTEMPTS
+EXIT_PENDING_TIMEOUT = manual.EXIT_PENDING_TIMEOUT
 EQUITY_EOD_EXIT_TIME = manual.EQUITY_EOD_EXIT_TIME
 MCX_EOD_EXIT_TIME = manual.MCX_EOD_EXIT_TIME
 POLL_SECONDS = 1.0
@@ -147,8 +147,7 @@ def _finish(basket, now):
 
 def _fill_leg(leg):
     manual._fill_status(leg)
-    if leg.get('external_closed_qty'):
-        leg['quantity'] -= leg['external_closed_qty']
+    if leg.get('external_closed_qty') and not leg['quantity'] and not manual._open_order(leg):
         leg['status'] = 'EXTERNALLY CLOSED'
 
 
@@ -178,12 +177,18 @@ def _submit_pair(path, baskets, basket, orders, side, credentials):
         manual._refresh_token(client, token)
 
 
-def _refresh_live(basket, credentials):
+def _refresh_live(root, baskets, basket, credentials, now, ledger):
+    def persist():
+        for leg in basket['legs'].values():
+            _fill_leg(leg)
+        atomic_json(root / ledger.baskets, baskets)
+
     for leg in basket['legs'].values():
-        orders = [order for order in [leg['entry_order'], *leg['exit_orders']]
-                  if order['status'] not in manual.TERMINAL]
-        for order in orders:
-            manual._refresh_order(order, credentials)
+        if leg['entry_order']['status'] not in manual.TERMINAL:
+            manual._refresh_order(leg['entry_order'], credentials)
+        for order in leg['exit_orders']:
+            if order['status'] not in manual.TERMINAL:
+                manual._recover_pending_exit(order, credentials, now, persist, lambda *event: None)
         _fill_leg(leg)
 
 
@@ -232,24 +237,17 @@ def _entry_complete(basket, credentials, now):
 def _verify_live_quantities(root, baskets, legs, credentials, now, ledger):
     client = credentials[0]
     rows = manual._broker_positions(credentials)
-    tracked = [leg for other in baskets if other.get('client_id') == client and other['status'] not in DONE
+    tracked = [leg for other in baskets if other.get('client_id') == client
                for leg in other['legs'].values()]
     tracked.extend(p for p in manual._read_positions(root, ledger) if p.get('client_id') == client)
     for leg in legs:
         leg.pop('quantity_error', None)
         try:
-            held = manual._broker_net_quantity(rows, leg)
+            if not manual.reconcile_live_quantity(leg, tracked, rows, credentials, now):
+                leg['quantity_error'] = leg['reconciliation_detail']
         except ValueError as exc:
             leg['quantity_error'] = str(exc)
-            continue
-        key = manual._position_key(leg)
-        owned = sum(p['quantity'] for p in tracked if manual._position_key(p) == key)
-        if held == 0:
-            leg.update(external_closed_qty=leg['quantity'], external_closed_at=_stamp(now))
-            _fill_leg(leg)
-        elif held < owned:
-            leg['quantity_error'] = (f"Dhan reports net quantity {held} for {leg['trading_symbol']}, "
-                                     f"with {owned} tracked. Check the position in Dhan before selling.")
+        _fill_leg(leg)
 
 
 def _pending_exit(leg):
@@ -268,15 +266,18 @@ def _exit_messages(basket, now):
         pending = _pending_exit(leg)
         message = leg.get('quantity_error')
         if pending:
-            # An older ledger may not record when this order was sent.
-            sent = pending.get('submitted_at') or pending.setdefault('pending_seen_at', now)
-            reference = pending.get('id') or pending['correlation_id']
-            message = f"SELL {reference} is {pending['status']}."
-            if now - sent >= EXIT_PENDING_TIMEOUT:
-                message += ' Exit confirmation timed out. Check Dhan. Another SELL requires a terminal order status.'
+            manual._exit_deadlines(pending, now)
+            identified = pending.get('id')
+            reference = identified or pending.get('correlation_id', 'unidentified order')
+            state = f"is {pending['status']}" if identified else 'has an unknown POST outcome'
+            message = pending.get('recovery_alert') or f'SELL {reference} {state}.'
+            if not pending.get('recovery_alert') and now >= pending['pending_deadline_at']:
+                message += ' Waiting for broker reconciliation before any replacement.'
+        elif leg['quantity'] and orders and orders[-1].get('recovery_alert'):
+            message = orders[-1]['recovery_alert']
         elif leg['quantity'] and len(orders) >= EXIT_ATTEMPTS:
             message = (f"{message} " if message else '') + (
-                f"Open qty {leg['quantity']} after {len(orders)} SELL attempts. Check Dhan before retrying.")
+                f"{manual.RECOVERY_EXHAUSTED}: {leg['quantity']} remain after {len(orders)} SELL attempts.")
         elif leg['quantity'] and orders and not message:
             last = orders[-1]
             broker_failure = manual.broker_failure_text(last)
@@ -292,6 +293,7 @@ def _live_exit(root, baskets, basket, credentials, now, ledger, *, force=False):
     if any(leg['entry_order']['status'] not in manual.TERMINAL for leg in legs.values()):
         return
     ready = [(side, leg) for side, leg in legs.items() if leg['quantity'] and not _pending_exit(leg)
+             and (force or not any(order.get('recovery_alert') for order in leg['exit_orders'][-1:]))
              and (force or now >= leg.get('next_exit_check', basket.get('next_exit_check', 0)))]
     if ready:
         for _, leg in ready:
@@ -306,13 +308,24 @@ def _live_exit(root, baskets, basket, credentials, now, ledger, *, force=False):
                     if (not leg['quantity'] or leg.get('quantity_error')
                             or (not force and len(leg['exit_orders']) >= EXIT_ATTEMPTS)):
                         continue
+                    previous = leg['exit_orders'][-1] if leg['exit_orders'] else {}
+                    recovery = bool(previous.get('recovery_retry') or previous.get('recovery_attempt'))
+                    if recovery and not force and submitted_at >= previous['reconciliation_deadline_at']:
+                        previous['recovery_alert'] = f'{manual.RECOVERY_EXHAUSTED}: SELL replacement deadline elapsed.'
+                        continue
+                    if recovery and manual.unresolved_contract_order(leg, credentials):
+                        manual._unproven_quantity(leg, 'Dhan reports a competing unresolved order for this contract.')
+                        leg['quantity_error'] = leg['reconciliation_detail']
+                        continue
                     order = manual.new_live_order('basket', leg['quantity'])
-                    order['submitted_at'] = submitted_at
+                    manual._exit_deadlines(order, submitted_at)
+                    order['recovery_attempt'] = recovery
                     leg['next_exit_check'] = submitted_at + EXIT_RETRY_DELAY
                     leg['exit_orders'].append(order)
                     orders.append((side, order))
                 if orders:
-                    _submit_pair(root / ledger.baskets, baskets, basket, orders, 'SELL', credentials)
+                    with manual.live_submission_lock(root):
+                        _submit_pair(root / ledger.baskets, baskets, basket, orders, 'SELL', credentials)
         except (OSError, ValueError) as exc:
             for _, leg in ready:
                 if leg['quantity']:
@@ -394,17 +407,20 @@ def enter_ce_pe_basket(underlying, expiry, ce_strike, pe_strike, lots=1, product
         existing = next((item for item in _snapshot(root, ledger) if item['id'] == basket_id), None)
         if existing is not None:
             return _replay_intent(existing, mode, credentials)
-    quotes = fetch_basket_quotes(legs.values(), live=mode == 'LIVE') if quotes is None else quotes
+    if mode == 'PAPER' and quotes is None:
+        quotes = fetch_basket_quotes(legs.values())
     now = time.time()
     for leg in legs.values():
-        ltp = manual._price(quotes.get(_key(leg)))
-        if ltp is None:
-            raise ValueError('Both legs need current option quotes before entry.')
-        if mode == 'PAPER' and leg['order_type'] == 'LIMIT' and ltp > leg['limit_price']:
-            raise ValueError('Both PAPER legs must be immediately fillable at their limits.')
         quantity = leg['lot_size'] * lots
-        leg['entry_order'] = (manual.new_live_order('basket', quantity) if credentials else
-                              manual._filled_order(quantity, ltp))
+        if credentials:
+            leg['entry_order'] = manual.new_live_order('basket', quantity)
+        else:
+            ltp = manual._price(quotes.get(_key(leg)))
+            if ltp is None:
+                raise ValueError('Both legs need current option quotes before entry.')
+            if leg['order_type'] == 'LIMIT' and ltp > leg['limit_price']:
+                raise ValueError('Both PAPER legs must be immediately fillable at their limits.')
+            leg['entry_order'] = manual._filled_order(quantity, ltp)
         manual._fill_status(leg)
     basket = dict(id=basket_id, legs=legs, mode=mode, product=product_type, underlying=underlying.upper(),
                   expiry=expiry, lots=lots, target_profit_inr=target, max_loss_inr=loss,
@@ -421,23 +437,21 @@ def enter_ce_pe_basket(underlying, expiry, ce_strike, pe_strike, lots=1, product
         if credentials:
             basket['client_id'] = credentials[0]
             keys = {_key(leg) for leg in legs.values()}
-            if any(other.get('client_id') == credentials[0] and other['status'] not in DONE and
-                   other['product'] == product_type and
-                   any(_key(leg) in keys for leg in other['legs'].values()) for other in baskets):
-                raise ValueError('An open LIVE basket already uses one of these contracts and this product.')
-        baskets.append(basket)
-        if credentials:
-            with publication_lock(root, ledger.manual_namespace):
+            with publication_lock(root, ledger.manual_namespace), manual.live_submission_lock(root):
                 recover_publication(root, ledger.manual_namespace, _locked=True)
-                if any(position.get('client_id') == credentials[0] and position['product'] == product_type and
-                       _key(position) in keys and position['entry_order']['status'] not in manual.TERMINAL
-                       for position in manual._read_positions(root, ledger)):
-                    raise ValueError('An unresolved LIVE manual buy uses one of these contracts and this product.')
+                manual.require_live_entry(root, credentials, legs.values(), basket['eod_exit_time'])
+                if any(other.get('client_id') == credentials[0] and other['status'] not in DONE and
+                       other['product'] == product_type and
+                       any(_key(leg) in keys for leg in other['legs'].values()) for other in baskets):
+                    raise ValueError('An open LIVE basket already uses one of these contracts and this product.')
+                baskets.append(basket)
                 _submit_pair(root / ledger.baskets, baskets, basket,
                              [(side, leg['entry_order']) for side, leg in legs.items()], 'BUY', credentials)
             _entry_complete(basket, credentials, now)
             if basket.get('exit_reason'):
                 _live_exit(root, baskets, basket, credentials, now, ledger)
+        else:
+            baskets.append(basket)
         atomic_json(root / ledger.baskets, baskets)
     return basket
 
@@ -523,7 +537,7 @@ def evaluate_and_manage_baskets(root=None, *, quotes=None, ledger=manual.EQUITY_
             try:
                 if basket['mode'] == 'LIVE' and basket['status'] != 'ACTIVE':
                     credentials = _live_credentials(basket)
-                    _refresh_live(basket, credentials)
+                    _refresh_live(root, baskets, basket, credentials, now, ledger)
                     if not basket.get('exit_reason') and _eod_due(basket, now):
                         _request_exit(basket, 'EOD_EXIT')
                     _entry_complete(basket, credentials, now)
@@ -653,6 +667,36 @@ def basket_monitor_status(root=None):
 
 def basket_monitor_heartbeat(root=None):
     return _monitor_heartbeat.get(_root(root))
+
+
+def live_risk_issue(root, client):
+    """Report active exposure problems without calling Dhan from the UI."""
+    from quant_mcx_options import MCX_LEDGER
+
+    root = _root(root)
+    now = time.time()
+    if issue := manual.watcher_issue(root, now):
+        return issue
+    try:
+        if issue := manual._account_ledger_issue(root, client):
+            return issue
+        for ledger in (manual.EQUITY_LEDGER, MCX_LEDGER):
+            for basket in _snapshot(root, ledger):
+                if basket.get('client_id') != client or basket['status'] != 'ACTIVE':
+                    continue
+                observed, marks = _marks.get((root, ledger), (0, {}))
+                if now - observed > 5 or any(price is None for price in _prices(basket, marks).values()):
+                    return 'An active LIVE basket has missing or stale quotes.'
+            for position in manual.load_manual_positions(root, ledger=ledger):
+                if position.get('client_id') != client or not manual._is_watched(position):
+                    continue
+                if issue := manual.manual_watch_error(position['id'], root):
+                    return issue
+                if position['current_ltp'] is None:
+                    return 'A watched LIVE manual position has missing or stale quotes.'
+    except (OSError, ValueError):
+        return 'The LIVE ledger could not be verified.'
+    return None
 
 
 _LEDGER_COLUMNS = ('Date', 'CE Strike', 'PE Strike', 'CE Entry', 'CE Exit', 'PE Entry', 'PE Exit',

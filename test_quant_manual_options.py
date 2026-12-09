@@ -1,8 +1,10 @@
 import csv
+from datetime import datetime
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -43,6 +45,11 @@ class ManualOptionsTests(unittest.TestCase):
         self.master.write_text(MASTER, encoding='utf-8')
         self.contract = manual.resolve_option_contract('NIFTY', '2099-12-01', 24000, 'CE',
                                                       lake_root=self.lake)
+        clock = self.enterContext(patch.object(manual, 'time', wraps=time))
+        clock.time.return_value = datetime(2026, 12, 8, 10, 0, tzinfo=manual.IST).timestamp()
+        self.enterContext(patch.object(manual, 'watcher_issue', return_value=None))
+        self.enterContext(patch.object(manual, '_broker_order_book', return_value=[]))
+        self.enterContext(patch.object(manual, '_fresh_entry_quotes', side_effect=lambda keys: dict.fromkeys(keys, 120)))
         for method in ('get', 'post', 'delete'):
             setattr(self, method, Mock(side_effect=AssertionError('Unexpected HTTP')))
         transport = patch('quant_manual_options.dhan_request',
@@ -184,7 +191,7 @@ class ManualOptionsTests(unittest.TestCase):
         self.assertEqual(self.get.call_args.args, ('https://api.dhan.co/v2/orders/external/' + tag,))
         manual.refresh_manual_orders(self.root)
         self.assertEqual(self.get.call_args.args, ('https://api.dhan.co/v2/orders/L1',))
-        with self.assertRaisesRegex(ValueError, 'insufficient open quantity'):
+        with self.assertRaisesRegex(ValueError, 'RECONCILIATION_REQUIRED'):
             manual.exit_manual_position(bought['id'], live_confirmed=True, root=self.root)
         self.post.assert_called_once()
 

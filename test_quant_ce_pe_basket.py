@@ -40,6 +40,11 @@ class BasketTests(unittest.TestCase):
         self.clock = clock.start()
         self.clock.time.return_value = SESSION_START.timestamp()
         self.addCleanup(clock.stop)
+        manual_clock = self.enterContext(patch.object(manual, 'time', wraps=time))
+        manual_clock.time.side_effect = self.clock.time
+        self.enterContext(patch.object(manual, 'watcher_issue', return_value=None))
+        self.enterContext(patch.object(manual, '_broker_order_book', return_value=[]))
+        self.enterContext(patch.object(manual, '_fresh_entry_quotes', return_value=ENTRY))
         self.addCleanup(basket.stop_basket_monitor, self.root)
         allowed = patch('quant_manual_options._request', side_effect=AssertionError('Unexpected broker request'))
         self.broker = allowed.start()
@@ -173,7 +178,9 @@ class BasketTests(unittest.TestCase):
                 return 200, [dict(securityId=sid, exchangeSegment=segment, productType='INTRADAY', netQty=65)
                              for segment, sid in (PE, CE)]
             if path == '/orders/pe-exit':
-                return 200, dict(orderId='pe-exit', orderStatus='PENDING' if pe_pending else 'REJECTED')
+                if method == 'DELETE':
+                    return 202, {}
+                return 200, fill('pe-exit', 0, 0, 'PENDING' if pe_pending else 'CANCELLED')
             self.assertEqual((method, path), ('POST', '/orders'))
             key = payload['exchangeSegment'], payload['securityId']
             if payload['transactionType'] == 'BUY':
@@ -196,8 +203,8 @@ class BasketTests(unittest.TestCase):
             pending, = basket.evaluate_and_manage_baskets(self.root, quotes={})
             self.assertEqual((sells.count(PE), sells.count(CE)), (1, ce_attempts))
             self.assertEqual(pending['status'], 'EXIT_PENDING')
-        self.assertIn('PE SELL pe-exit is PENDING. Exit confirmation timed out.', pending['error'])
-        self.assertIn('CE Open qty 65 after 3 SELL attempts.', pending['error'])
+        self.assertIn('PE SELL pe-exit is PENDING. Waiting for broker reconciliation', pending['error'])
+        self.assertIn('CE RECOVERY_EXHAUSTED: 65 remain after 3 SELL attempts.', pending['error'])
 
         pe_pending = False
         self.clock.time.return_value += 1
@@ -222,6 +229,11 @@ class BasketTests(unittest.TestCase):
 
         self.broker.side_effect = broker
         self.enter(mode='LIVE', live_confirmed=True)
+        active, = basket.evaluate_and_manage_baskets(self.root, quotes={})
+        self.assertEqual(active['status'], 'ACTIVE')
+        self.assertIn('RECONCILIATION_REQUIRED', active['error'])
+        self.assertEqual(sells, [])
+        self.clock.time.return_value += manual.AUTO_RETRY_SECONDS
         closed, = basket.evaluate_and_manage_baskets(self.root, quotes={})
         self.assertEqual((closed['status'], closed['exit_reason']), ('CLOSED', 'EXTERNAL_POSITION_DRIFT'))
         pe = closed['legs']['PE']
@@ -342,7 +354,7 @@ class BasketTests(unittest.TestCase):
     @patch('quant_manual_options.time.sleep')
     @patch('quant_manual_options._credentials', return_value=('client', 'token'))
     def test_live_quotes_ignore_previous_trade_after_freshness_window(self, credentials, sleep):
-        now = datetime.now(manual.IST)
+        now = datetime.fromtimestamp(self.clock.time.return_value, manual.IST)
         self.broker.return_value = 200, {'data': {'NSE_FNO': {
             PE[1]: {'last_price': 180, 'last_trade_time': now.strftime('%d/%m/%Y %H:%M:%S')},
             CE[1]: {'last_price': 90, 'last_trade_time': (now - timedelta(minutes=3)).isoformat()},

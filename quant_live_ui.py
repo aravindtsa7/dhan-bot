@@ -124,7 +124,8 @@ def status_pill(label, tone):
 
 @st.fragment(run_every='3s')
 def readiness(root):
-    from quant_ce_pe_basket import basket_monitor_heartbeat, basket_monitor_status
+    from quant_ce_pe_basket import basket_monitor_heartbeat, live_risk_issue
+    from quant_manual_options import watcher_issue
 
     account = credentials()
     offline = os.getenv('QUANT_UI_OFFLINE') == '1'
@@ -141,16 +142,15 @@ def readiness(root):
             token = reads.poll(('funds', account), lambda: _fund_status(account), ttl=3, fallback='Checking')
         if expiry is not None and expiry <= time.time() and token != 'Verified':
             token = 'Expired'
-    running, error = basket_monitor_status(root)
     heartbeat = basket_monitor_heartbeat(root)
-    age = time.time() - heartbeat if heartbeat else float('inf')
-    watching = running and not error and age <= 20
+    watcher_error = watcher_issue(root, time.time())
+    risk_error = live_risk_issue(root, account[0]) if account[0] else watcher_error
     pulse = datetime.fromtimestamp(heartbeat, ZoneInfo('Asia/Kolkata')).strftime('%H:%M:%S IST') if heartbeat else 'Waiting'
-    connection = status_pill('CONNECTED', 'connected') if token == 'Verified' and watching else status_pill('DEGRADED', 'degraded')
+    connection = status_pill('CONNECTED', 'connected') if token == 'Verified' and not risk_error else status_pill('DEGRADED', 'degraded')
+    risk_note = f'<p>{escape(risk_error)}</p>' if risk_error else ''
     st.html(f'<section class="terminal-health"><header>Live readiness {connection}</header>'
             f'<dl><dt>Outbound IPv4</dt><dd>{escape(ip)}</dd><dt>Dhan token</dt><dd>{escape(token)}</dd>'
-            f'<dt>Watcher heartbeat</dt><dd>{escape(pulse)}{" · stale" if heartbeat and not watching else ""}</dd>'
-            '</dl></section>')
+            f'<dt>Watcher heartbeat</dt><dd>{escape(pulse)}</dd></dl>{risk_note}</section>')
 
 
 @st.fragment(run_every='3s')

@@ -53,6 +53,11 @@ class MCXOptionsTests(unittest.TestCase):
         self.clock = clock.start()
         self.clock.time.return_value = SESSION_START.timestamp()
         self.addCleanup(clock.stop)
+        manual_clock = self.enterContext(patch.object(manual, 'time', wraps=time))
+        manual_clock.time.side_effect = self.clock.time
+        self.enterContext(patch.object(manual, 'watcher_issue', return_value=None))
+        self.enterContext(patch.object(manual, '_broker_order_book', return_value=[]))
+        self.enterContext(patch.object(manual, '_fresh_entry_quotes', side_effect=lambda keys: dict.fromkeys(keys, 120)))
         broker = patch('quant_manual_options._request', side_effect=AssertionError('Unexpected Dhan request'))
         self.broker = broker.start()
         self.addCleanup(broker.stop)

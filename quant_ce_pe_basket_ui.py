@@ -154,6 +154,8 @@ def _render_builder(lake_root, root, *, has_live):
                                       key='basket_trail_floor')
     if mode == 'LIVE':
         st.caption('LIVE legs can fill independently. The monitor reconciles both orders and unwinds incomplete entries.')
+        if issue := manual.live_entry_issue(root, [segment for segment, _ in keys], eod.strftime('%H:%M')):
+            st.warning(issue)
     elif any(leg['kind'] == 'LIMIT' for leg in legs.values()):
         st.caption('PAPER enters both legs when both quotes are available and any limit is immediately fillable.')
     disabled = (any(not leg['contract'] or (leg['kind'] == 'LIMIT' and not leg['limit']) for leg in legs.values())
@@ -268,10 +270,11 @@ def _render_kpis(active, *, refreshing, running, issue):
 
 
 def _leg_row(side, leg, mark):
+    status = leg.get('reconciliation_status') or leg['status']
     return (f'<tr><th scope="row">{_pill(side, side.lower())}</th><td>{leg["strike"]:,.0f}</td>'
             f'<td>{leg["quantity"]:,}</td><td>{_price(leg["entry_price"])}</td><td>{_price(mark.get("ltp"))}</td>'
             f'<td class="{_pnl_tone(mark.get("pnl"))}">{_price(mark.get("pnl"))}</td>'
-            f'<td>{_status_pill(leg["status"])}</td></tr>')
+            f'<td>{_status_pill(status)}</td></tr>')
 
 
 def _render_basket(item, root, confirmed):
