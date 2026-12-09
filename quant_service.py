@@ -1,4 +1,5 @@
 """Start the square-off watcher before accepting any Streamlit session."""
+import asyncio
 import sys
 
 from streamlit.web.cli import main as streamlit_main
@@ -8,6 +9,10 @@ from quant_workspace import BASE, trading_root, watcher_enabled
 
 
 def main():
+    # On Windows the Proactor loop can raise during normal browser disconnects.
+    # The web process uses sockets only. Paper workers run as separate processes.
+    if sys.platform == 'win32':
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     root = trading_root()
     enabled = watcher_enabled(root)
     if enabled:
