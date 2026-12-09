@@ -13,7 +13,7 @@ from quant_backtester import (Config, RESEARCH_STRATEGIES, STRATEGIES, BOOK_STRA
 from quant_lake import QuantDataLake, IST
 from step2_build_data_lake import writer_lock
 
-PAGES = ['Overview', 'Data Lake', 'Data Quality', 'Backtests', 'Reports', 'Live Paper Trading', 'CE-PE Basket', 'MCX Options']
+from quant_workspace import PAGES as PAGES
 INSTRUMENT_LABELS = {'NIFTY 50': 'NIFTY', 'SENSEX': 'SENSEX', 'BANKNIFTY': 'BANKNIFTY',
                      'CRUDEOIL': 'CRUDEOIL', 'NATURALGAS': 'NATURALGAS', 'GOLDM': 'GOLDM'}
 STRATEGY_LABELS = {
@@ -120,14 +120,17 @@ def read_json(path):
         raise ValueError(f'{Path(path).name} could not be read. Restore or repair this file before continuing.') from exc
 
 
-def lake_snapshot(root):
+def lake_snapshot(root, *, include_markets=True, metadata=None):
     """Shared cards use the same evidence-bound statuses as the data pages."""
     from quant_data_quality import inventory, report_state, group_status
     root = Path(root)
-    inv = inventory(root)
-    state = report_state(root, inv)
+    if metadata is None:
+        inv = inventory(root)
+        state = report_state(root, inv)
+    else:
+        inv, state = metadata
     markets = dict.fromkeys(('NIFTY', 'BANKNIFTY', 'SENSEX'))
-    for name in markets:
+    for name in markets if include_markets else ():
         stream = inv['streams'].get('spot_1m|'+name)
         if not stream or not stream['last']:
             continue

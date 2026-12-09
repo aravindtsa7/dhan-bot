@@ -50,7 +50,7 @@ def _underlying(value):
 
 @lru_cache(maxsize=4)
 def _read_mcx_master(path, mtime_ns, size):
-    source = pd.read_csv(path, dtype=str, keep_default_na=False, encoding='utf-8-sig')
+    source = manual.read_scrip_master(path, mtime_ns, size)
     compact = 'SEM_SMST_SECURITY_ID' in source
     fields = ('SEM_EXM_EXCH_ID', 'SEM_INSTRUMENT_NAME', 'SEM_SMST_SECURITY_ID', 'SEM_TRADING_SYMBOL',
               'SEM_LOT_UNITS', 'SEM_EXPIRY_DATE', 'SEM_STRIKE_PRICE', 'SEM_OPTION_TYPE') if compact else (

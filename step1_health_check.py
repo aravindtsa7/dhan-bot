@@ -18,6 +18,7 @@ import pandas as pd
 import pyotp
 import requests
 from dotenv import load_dotenv, set_key
+from quant_dhan_http import ipv4_only, request as dhan_request
 
 ROOT = Path(__file__).resolve().parent
 ENV_FILE = ROOT / '.env'
@@ -83,10 +84,9 @@ def unwrap(body):
     raise CheckError('RESPONSE', 'Unexpected nested response')
 
 
-def http_json(method, url, **kwargs):
+def http_json(method, url, *, timeout=3, **kwargs):
     try:
-        response = requests.request(method, url, timeout=(10, 40),
-                                    allow_redirects=False, **kwargs)
+        response = dhan_request(method, url, timeout=timeout, **kwargs)
     except requests.RequestException:
         raise CheckError('NETWORK') from None
     try:
@@ -115,7 +115,7 @@ class DhanClient:
 
     def call(self, name, endpoint, *, kwargs=None, payload=None, method='POST'):
         fn = getattr(self.client, name, None)
-        use_sdk = callable(fn)
+        use_sdk = not ipv4_only() and callable(fn)
         if use_sdk:
             try:
                 inspect.signature(fn).bind(**(kwargs or {}))

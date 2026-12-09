@@ -3,7 +3,7 @@ from html import escape
 import pandas as pd
 import streamlit as st
 
-from quant_coverage import freshness, inventory_health,clean_label
+from quant_coverage import freshness, clean_label
 from quant_inventory_health import percent_label
 from quant_data_quality import stream_sessions
 from quant_data_sync import repair_dataset_gaps
@@ -44,6 +44,11 @@ def inventory_rows(inv):
     return result
 
 
+@st.cache_data(ttl=300, max_entries=8, show_spinner=False)
+def _display_rows(root, fingerprint, _inventory):
+    return inventory_rows(_inventory)
+
+
 def do_repair(root,selection):
     try:
         progress=st.empty()
@@ -62,25 +67,32 @@ def repair_log(inv):
     st.caption('Negative-volume corrections and synthetic flat candles retain original evidence. Synthetic candles are modeled inputs, not recovered market quotes. Long gaps and conflicts require source investigation.')
     if entries:
         table=pd.DataFrame(entries);st.dataframe(table,hide_index=True,width='stretch',height=min(330,40+35*len(table)))
-        st.download_button('Export repair log CSV',table.to_csv(index=False),'repair_log.csv','text/csv',key='repair_log_export')
+        st.download_button('Export repair log CSV',lambda: table.to_csv(index=False),'repair_log.csv','text/csv',key='repair_log_export')
     else:st.info('No repair events recorded. Quarantine evidence is available in the audit findings and manifest records below.')
 
 
+@st.cache_data(ttl=300, max_entries=32, show_spinner=False)
+def _quarantine_frame(path, stamp):
+    import duckdb
+
+    with duckdb.connect() as db:
+        db.execute("SET TimeZone='Asia/Kolkata'")
+        return db.execute('SELECT * FROM read_parquet(?) ORDER BY timestamp LIMIT 100', [path]).df()
+
+
 def quarantine_preview(root,inv):
-    from quant_data_quality import safe_path
+    from quant_data_quality import file_stamp, safe_path
     records=[r for r in inv['records'] if r.get('quarantine_path')]
     with st.expander('Inspect rejected input candles',expanded=False):
         if not records:st.info('No quarantine files recorded in this manifest.');return
         index=st.selectbox('Quarantined stream / partition',range(len(records)),format_func=lambda i:records[i]['instrument']+' · '+records[i]['start'],key='quality_quarantine')
         record=records[index]
         try:
-            import duckdb
-            with duckdb.connect() as db:
-                db.execute("SET TimeZone='Asia/Kolkata'")
-                frame=db.execute('SELECT * FROM read_parquet(?) ORDER BY timestamp LIMIT 100',[str(safe_path(root,record['quarantine_path']))]).df()
+            path = safe_path(root, record['quarantine_path'])
+            frame = _quarantine_frame(str(path), file_stamp(path))
             st.dataframe(frame,hide_index=True,width='stretch',height=230)
             st.caption('First 100 raw rejected input rows for this manifest partition. Recovery does not delete these records; compare timestamps with the repair log. These rows are separate from committed candle totals.')
-            st.download_button('Export displayed quarantine CSV',frame.to_csv(index=False),record['instrument']+'_'+record['start']+'_quarantine_preview.csv','text/csv',key='quarantine_export')
+            st.download_button('Export displayed quarantine CSV',lambda: frame.to_csv(index=False),record['instrument']+'_'+record['start']+'_quarantine_preview.csv','text/csv',key='quarantine_export')
         except Exception as exc:st.error(f'Quarantine evidence is unreadable ({type(exc).__name__}). It has not been discarded. Inspect the recorded path in manifest details.')
 
 
@@ -105,10 +117,10 @@ def inventory_summary(root,inv,rows,health,now=None):
 
 
 def render_inventory(root,inv,state):
-    from quant_data_ui import size_label
+    from quant_data_ui import display_inventory_health, size_label
     pending=st.session_state.pop('lab_pending_backfill',None)
     if pending:st.session_state.sync_selection=pending
-    rows=inventory_rows(inv)
+    rows=_display_rows(root, (inv['manifest_fingerprint'], inv['file_fingerprint']), inv)
     a,b,c=st.columns(3)
     if a.button('⚡ Sync All to Latest',type='primary',width='stretch',key='lab_sync_all'):_run(root,'All Datasets',latest=True)
     if b.button('🔧 Repair All Gaps',width='stretch',key='lab_repair_all'):do_repair(root,'All Datasets')
@@ -122,7 +134,7 @@ def render_inventory(root,inv,state):
             if st.button('Close backfill panel',key='lab_close'):st.session_state.pop('lab_backfill',None);st.rerun()
     force=st.button('Refresh cached health',key='lab_check_health',help='Health is measured automatically and persisted against lake/audit fingerprints. This forces a local recalculation; no downloads.')
     with st.spinner('Loading calculated row health…'):
-        health=inventory_health(root,inv,state,force=force)
+        health=display_inventory_health(root,inv,state,force=force)
     reports=health['rows']
     if health.get('cache_warning'):st.warning(health['cache_warning'])
     products={r['product'] for r in rows if r['rows']}

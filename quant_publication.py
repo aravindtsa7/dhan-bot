@@ -17,6 +17,7 @@ from pathlib import Path
 from random import uniform
 import re
 import shutil
+from threading import Lock
 import time
 import uuid
 
@@ -24,6 +25,9 @@ PROTOCOL_VERSION = 1
 TERMINAL = frozenset(('COMMITTED', 'ROLLED_BACK'))
 REPLACE_ATTEMPTS = 6
 TRANSIENT_WINDOWS_REPLACE_ERRORS = frozenset((5, 32, 33))
+TRADING_NAMESPACES = frozenset(('paper', 'manual_options', 'ce_pe_baskets', 'mcx_manual_options', 'mcx_ce_pe_baskets'))
+_thread_locks = {}
+_thread_locks_guard = Lock()
 
 
 class PublicationError(OSError):
@@ -106,9 +110,12 @@ def _replace(source, target):
 
 def _json(path, value):
     tmp = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
-    _write(tmp, json.dumps(value, indent=2, sort_keys=True, allow_nan=False).encode('utf-8'))
-    _replace(tmp, path)
-    _sync_directory(path.parent)
+    try:
+        _write(tmp, json.dumps(value, indent=2, sort_keys=True, allow_nan=False).encode('utf-8'))
+        _replace(tmp, path)
+        _sync_directory(path.parent)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _base(root, namespace):
@@ -139,12 +146,32 @@ def _failure(exc, phase, relative=''):
 
 @contextmanager
 def publication_lock(root, namespace):
-    base = _base(root, namespace)
-    base.mkdir(parents=True, exist_ok=True)
-    with (base/'lock').open('a+b') as stream:
+    lock = _base(root, namespace) / 'lock'
+    if namespace in TRADING_NAMESPACES:
+        with serialized_file_lock(lock):
+            yield
+    else:
+        with _file_lock(lock, timeout=.5):
+            yield
+
+
+@contextmanager
+def serialized_file_lock(path):
+    """Serialize trading mutations across both threads and processes."""
+    path = Path(path).resolve()
+    with _thread_locks_guard:
+        thread_lock = _thread_locks.setdefault(path, Lock())
+    with thread_lock, _file_lock(path, timeout=None):
+        yield
+
+
+@contextmanager
+def _file_lock(path, *, timeout):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('a+b') as stream:
         # Windows can lock byte zero of an empty file as well.
         stream.seek(0)
-        deadline = time.monotonic() + .5
+        deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             try:
                 if os.name == 'nt':
@@ -155,7 +182,9 @@ def publication_lock(root, namespace):
                     fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except (PermissionError, BlockingIOError) as exc:
-                remaining = deadline - time.monotonic()
+                if os.name != 'nt' and not isinstance(exc, BlockingIOError):
+                    raise
+                remaining = .05 if deadline is None else deadline - time.monotonic()
                 if remaining <= 0:
                     raise PublicationBusyError('Publication busy; retry after its owner releases the lock') from exc
                 time.sleep(min(remaining, uniform(.012, .018)))

@@ -6,11 +6,12 @@ import io
 import json
 import math
 import re
-import time
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
+
+from quant_live_ui import option_quotes, rupees, status_pill, ticket_intent, watcher
 import quant_manual_options as manual
 from quant_publication import PROTOCOL_VERSION, TERMINAL, PublicationBusyError
 
@@ -253,21 +254,6 @@ def pnl_row(row):
     return [f'background-color: {color}; color: #eff6ff' if color else '' for _ in row]
 
 
-def rupees(value):
-    return 'N/A' if value is None else f'₹{value:,.2f}'
-
-
-def _manual_quotes(keys, *, refresh=False):
-    cache = st.session_state.setdefault('manual_quote_cache', {})
-    now = time.monotonic()
-    missing = tuple(key for key in dict.fromkeys(keys)
-                    if refresh or key not in cache or now - cache[key][0] >= QUOTE_SECONDS)
-    if missing:
-        prices = manual.fetch_market_ltps(missing)
-        cache.update({key: (time.monotonic(), prices.get(key)) for key in missing})
-    return {key: cache[key][1] for key in keys}
-
-
 def _manual_quote_key(position):
     return position['exchange_segment'], position['security_id']
 
@@ -290,8 +276,9 @@ def _manual_action(action, *, live=False):
                 status = result['status']
                 order = result['exit_orders'][-1] if result['exit_orders'] else result['entry_order']
                 message = f"{symbol} · {result['mode']} · {status} · {order.get('id') or order['correlation_id']}"
-                if order['status'] in {'REJECTED', 'CANCELLED', 'EXPIRED'}:
-                    notices.append(('warning', f"{message} · Order {order['status']}"))
+                failure = manual.broker_failure_text(order)
+                if failure or order['status'] in {'REJECTED', 'CANCELLED', 'EXPIRED'}:
+                    notices.append(('warning', f"{message} · {failure or order['status']}"))
                 else:
                     notices.append(('success' if status in ('OPEN', 'CLOSED') else 'info', message))
     except (ValueError, OSError) as exc:
@@ -317,7 +304,7 @@ def _manual_contract(lake_root, positions):
     spot_key = ('IDX_I', str(manual.UNDERLYINGS[underlying][1]))
     if strikes:
         keys.append(spot_key)
-    quotes = _manual_quotes(keys, refresh=refresh)
+    quotes = option_quotes(keys, refresh=refresh)
     spot = quotes.get(spot_key)
     atm = min(strikes, key=lambda strike: abs(strike - spot)) if strikes and spot else None
     strike_key = f'manual_strike_{underlying}_{expiry}_{side}'
@@ -330,7 +317,7 @@ def _manual_contract(lake_root, positions):
     if contract:
         key = _manual_quote_key(contract)
         if key not in quotes:
-            quotes.update(_manual_quotes([key], refresh=refresh))
+            quotes.update(option_quotes([key], refresh=refresh))
         badge.badge(f"{contract['trading_symbol']}  |  Security ID {contract['security_id']}  |  "
                     f"Lot Size {contract['lot_size']}  |  Live LTP {rupees(quotes[key])}", color='blue')
         if atm is None:
@@ -376,9 +363,10 @@ def _manual_entry(root, mode, side, contract, quotes, confirmed):
                 contract, lots, mode=mode, product=product, order_type=order_type, limit_price=limit,
                 stop_loss=stop, target_profit=target, sl_tp_unit=unit, trailing_breakeven_trigger=trail,
                 auto_exit_enabled=auto_exit, include_charges_buffer=charges and inr,
-                ltp=ltp, live_confirmed=confirmed, root=root)
+                ltp=ltp, live_confirmed=confirmed, root=root, intent_id=ticket_intent('manual_entry_intent'))
+            st.session_state.pop('manual_entry_intent', None)
             if opened['auto_exit_enabled'] and opened['status'] in ('OPEN', 'ENTRY PENDING'):
-                manual.start_manual_monitor(root)
+                watcher(str(root))
             return opened
 
         _manual_action(buy, live=mode == 'LIVE')
@@ -469,6 +457,8 @@ def _manual_positions(root, positions, quotes, confirmed):
                             help=f"Exit {position['trading_symbol']}"):
             _manual_action(lambda: manual.exit_manual_position(
                 position['id'], ltp=ltp, live_confirmed=confirmed, root=root), live=live)
+        if failure := manual.position_failure_text(position):
+            st.warning(failure)
         if error := manual.manual_watch_error(position['id'], root):
             st.warning(error)
         _manual_edit_targets(root, position)
@@ -483,19 +473,15 @@ def _manual_positions(root, positions, quotes, confirmed):
 
 
 @st.fragment(run_every='1s')
-def _render_manual_positions(root, confirmed):
+def _render_manual_positions(root, confirmed=None):
+    if confirmed is None:
+        confirmed = st.session_state.get('manual_confirm_live', False)
     try:
         positions = [p for p in manual.load_manual_positions(root)
                      if p['status'] in ('OPEN', 'ENTRY PENDING', 'EXIT PENDING')]
         events = manual.load_manual_order_history(root)
-        keys = [_manual_quote_key(p) for p in positions if manual._can_exit(p) and not manual._is_watched(p)]
-        quotes = _manual_quotes(keys)
-        cache = st.session_state.get('manual_quote_cache', {})
-        now = time.monotonic()
-        for position in positions:
-            key = _manual_quote_key(position)
-            if key not in quotes and (saved := cache.get(key)) and now - saved[0] < manual.AUTO_RETRY_SECONDS:
-                quotes[key] = saved[1]
+        keys = [_manual_quote_key(p) for p in positions if manual._can_exit(p)]
+        quotes = option_quotes(keys)
         _manual_positions(root, positions, quotes, confirmed)
         with st.expander('Recent manual orders'):
             if events:
@@ -503,6 +489,9 @@ def _render_manual_positions(root, confirmed):
                            'status': 'Status', 'order_id': 'Order ID', 'http_status': 'HTTP',
                            'filled_qty': 'Filled Qty', 'fill_price': 'Fill Price',
                            'realized_pnl': 'Realized P&L', 'exit_reason': 'Exit Reason'}
+                for row in events:
+                    row['broker_details'] = manual.order_event_failure_text(row)
+                columns['broker_details'] = 'Dhan error'
                 st.dataframe(pd.DataFrame(events)[list(columns)].rename(columns=columns),
                              hide_index=True, width='stretch')
             else:
@@ -513,26 +502,32 @@ def _render_manual_positions(root, confirmed):
         st.warning(f'Manual positions unavailable · {exc}')
 
 
-def render_manual_option_ticket(lake_root):
-    root = Path(lake_root) / 'paper_trades'
+@st.fragment(run_every='3s')
+def _render_manual_ticket(lake_root, root):
+    if st.session_state.pop('manual_reset_confirmation', False):
+        _reset_manual_confirmation()
+    for level, message in st.session_state.pop('manual_notices', []):
+        getattr(st, level)(message)
+    try:
+        positions = [p for p in manual.load_manual_positions(root)
+                     if p['status'] in ('OPEN', 'ENTRY PENDING', 'EXIT PENDING')]
+        mode, side, contract, quotes = _manual_contract(lake_root, positions)
+        st.html(status_pill(mode, mode.lower()))
+        confirmed = False
+        if mode == 'LIVE' or any(p['mode'] == 'LIVE' for p in positions):
+            confirmed = st.checkbox('Confirm Live Real-Money Order', key='manual_confirm_live',
+                                    help='LIVE intraday entry authorizes EOD square-off at 15:15 IST. Target/SL exits also require the auto-square-off setting.')
+        _manual_entry(root, mode, side, contract, quotes, confirmed)
+    except (OSError, ValueError) as exc:
+        st.warning(f'Manual options unavailable · {exc}')
+
+
+def render_manual_option_ticket(lake_root, *, trading_root=None):
+    root = Path(trading_root) if trading_root is not None else Path(lake_root) / 'paper_trades'
     with st.container(border=True, key='manual_options'):
         st.subheader('Manual Option Trading')
-        if st.session_state.pop('manual_reset_confirmation', False):
-            _reset_manual_confirmation()
-        for level, message in st.session_state.pop('manual_notices', []):
-            getattr(st, level)(message)
-        try:
-            positions = [p for p in manual.load_manual_positions(root)
-                         if p['status'] in ('OPEN', 'ENTRY PENDING', 'EXIT PENDING')]
-            mode, side, contract, quotes = _manual_contract(lake_root, positions)
-            confirmed = False
-            if mode == 'LIVE' or any(p['mode'] == 'LIVE' for p in positions):
-                confirmed = st.checkbox('Confirm Live Real-Money Order', key='manual_confirm_live',
-                                        help='LIVE entry with auto-square-off also authorizes its automatic sell orders.')
-            _manual_entry(root, mode, side, contract, quotes, confirmed)
-            _render_manual_positions(root, confirmed)
-        except (OSError, ValueError) as exc:
-            st.warning(f'Manual options unavailable · {exc}')
+        _render_manual_ticket(lake_root, root)
+        _render_manual_positions(root)
 
 
 @st.fragment(run_every='3s')
@@ -590,7 +585,7 @@ def render_live_paper_room(root):
         if room['downloadable']:
             legacy='Legacy' in room['publication_status']
             st.download_button('Download legacy ledger (unverified)' if legacy else 'Download paper ledger',
-                room['ledger'].to_csv(index=False), 'paper_ledger_legacy_unverified.csv' if legacy else 'paper_ledger.csv',
+                lambda: room['ledger'].to_csv(index=False), 'paper_ledger_legacy_unverified.csv' if legacy else 'paper_ledger.csv',
                 'text/csv', key='paper_csv')
     with st.expander('Account status and files'):
         st.caption(f"Source: {Path(root) / room['source']}. Snapshot status: {room['publication_status']}. "

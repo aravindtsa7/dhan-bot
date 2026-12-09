@@ -1,6 +1,7 @@
 """Weekly multi-strike option ladders and observed fixed-strike replay."""
 from datetime import date, time, timedelta
 from pathlib import Path
+from threading import Lock
 
 import duckdb
 import pandas as pd
@@ -12,6 +13,7 @@ from quant_lake import IST, ROOT, QuantDataLake
 from quant_calendar import CALENDAR_HASH, regular_session
 from quant_coverage import session_cutoff
 import json
+import math
 
 
 def latest_lake_date(root=ROOT):
@@ -38,7 +40,6 @@ def latest_lake_date(root=ROOT):
 
 
 FIRST_DATE = date(2024, 1, 1)
-LAST_DATE = latest_lake_date(ROOT)
 CHAIN_COLUMNS = ['CE stream', 'CE LTP', 'CE Volume', 'CE OI', 'CE IV',
                  'Strike Price', 'Spot Index LTP',
                  'PE LTP', 'PE Volume', 'PE OI', 'PE IV', 'PE stream']
@@ -46,15 +47,27 @@ MATRIX_COLUMNS = ['CE LTP Chg (%)', 'CE OI', 'CE OI Chg (%)', 'CE Volume', 'CE I
                   'Strike Price', 'LTP (PE)', 'PE IV', 'PE Volume', 'PE OI Chg (%)', 'PE OI', 'PE LTP Chg (%)']
 
 
-@st.cache_data(ttl=120, show_spinner=False)
+@st.cache_resource(show_spinner=False)
+def _duckdb_source():
+    return duckdb.connect(), Lock()
+
+
+def _historical_lake(root):
+    connection, lock = _duckdb_source()
+    with lock:
+        cursor = connection.cursor()
+    return QuantDataLake(root, connection=cursor)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
 def load_expiries(root, revision, instrument, calendar_revision=CALENDAR_HASH):
-    with QuantDataLake(root) as lake:
+    with _historical_lake(root) as lake:
         return lake.option_expiries(instrument)
 
 
-@st.cache_data(ttl=120, show_spinner=False)
+@st.cache_data(ttl=300, show_spinner=False)
 def load_week(root, revision, instrument, expiry, basis, first_session, calendar_revision=CALENDAR_HASH):
-    with QuantDataLake(root) as lake:
+    with _historical_lake(root) as lake:
         end = str(date.fromisoformat(expiry) + timedelta(days=1))
         options = lake.option_history(instrument, expiry, str(first_session), end, basis)
         spot = lake.query(instrument, str(first_session), end)
@@ -210,21 +223,25 @@ def replay_figure(frame, title):
                         row_heights=[.62, .19, .19], subplot_titles=[title, 'Volume', 'Open interest'])
     # Explicit local wall-clock axes avoid browser timezone conversion.
     x = frame.timestamp.dt.tz_localize(None)
-    fig.add_trace(go.Candlestick(x=x, open=frame.open, high=frame.high, low=frame.low,
-                                close=frame.close, name='Observed OHLC',
+    complete = frame.loc[frame[['open', 'high', 'low', 'close']].notna().all(axis=1)]
+    fig.add_trace(go.Candlestick(x=x.loc[complete.index], open=complete.open, high=complete.high,
+                                low=complete.low, close=complete.close, name='Observed OHLC',
                                 increasing_line_color='#36cfaf', decreasing_line_color='#ff6685'), row=1, col=1)
-    colors = ['#36cfaf' if c >= o else '#ff6685' for c, o in zip(frame.close, frame.open)]
-    fig.add_trace(go.Bar(x=x, y=frame.volume, name='Volume', marker_color=colors), row=2, col=1)
+    volume = complete.loc[complete.volume.notna()]
+    colors = ['#36cfaf' if c >= o else '#ff6685' for c, o in zip(volume.close, volume.open)]
+    fig.add_trace(go.Bar(x=x.loc[volume.index], y=volume.volume, name='Volume', marker_color=colors), row=2, col=1)
     oi_x, oi_y, last_day = [], [], None
     for timestamp, oi in zip(x, frame.oi):
         if last_day is not None and timestamp.date() != last_day:
             oi_x.append(None); oi_y.append(None)
-        oi_x.append(timestamp); oi_y.append(oi)
+        oi_x.append(timestamp); oi_y.append(oi if pd.notna(oi) and math.isfinite(oi) else None)
         last_day = timestamp.date()
     fig.add_trace(go.Scatter(x=oi_x, y=oi_y, name='OI', mode='lines+markers',
                              connectgaps=False, marker_size=3, line_color='#92a7ff'), row=3, col=1)
     fig.update_xaxes(rangeslider_visible=False, tickformat='%d %b<br>%H:%M', hoverformat='%d %b %Y %H:%M',
                      rangebreaks=[dict(bounds=['sat', 'mon']), dict(bounds=[15 + 31/60, 9.25], pattern='hour')])
+    if len(x) > 1:
+        fig.update_xaxes(range=[x.iloc[0], x.iloc[-1]])
     fig.update_xaxes(title_text='Time (IST) · candle start', row=3, col=1)
     fig.update_yaxes(title_text='Premium', row=1, col=1)
     fig.update_layout(template='plotly_dark', paper_bgcolor='#0b101a', plot_bgcolor='#101827',
@@ -246,7 +263,7 @@ def render_option_chain(root=ROOT):
 def _render_option_chain(root):
     manifest = root / 'ingestion_manifest.json'
     revision = manifest.stat().st_mtime_ns if manifest.exists() else 0
-    latest_date = max(LAST_DATE, latest_lake_date(root))
+    latest_date = latest_lake_date(root)
     a, b = st.columns([4, 1])
     instrument = a.selectbox('Chain instrument', ['NIFTY', 'SENSEX'],
         format_func=lambda v: 'Nifty' if v == 'NIFTY' else 'Sensex', key='chain_instrument')
@@ -332,7 +349,7 @@ def _render_option_chain(root):
         st.dataframe(pd.DataFrame(chain.attrs['coverage']), hide_index=True, width='stretch')
         st.caption(f'{int(options.quote_conflict.sum())} conflicting strike/minute observations excluded. '
                    'Missing or conflicting OHLC candles are not modeled or forward-filled.')
-    st.download_button('Export option chain CSV', chain.to_csv(index=False),
+    st.download_button('Export option chain CSV', lambda: chain.to_csv(index=False),
                        f'{instrument}_{expiry}_{day}_{snapshot_time:%H%M}_chain.csv', 'text/csv', key='chain_matrix_export')
     st.divider()
     a, b, c = st.columns([2, 1, 2])
@@ -357,5 +374,5 @@ def _render_option_chain(root):
     replay['expiry_date'], replay['expiry_basis'] = expiry, basis
     with st.expander('Inspect replay candles'):
         st.dataframe(replay, hide_index=True, width='stretch')
-    st.download_button('Export strike replay CSV', replay.to_csv(index=False),
+    st.download_button('Export strike replay CSV', lambda: replay.to_csv(index=False),
                        f'{instrument}_{expiry}_{strike:g}_{side}_{timeframe}.csv', 'text/csv', key='chain_export')

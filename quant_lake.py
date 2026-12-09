@@ -1,15 +1,11 @@
 """Parquet/DuckDB query foundation. Dates are inclusive start, exclusive end, in IST."""
 from pathlib import Path
 import json
-import time
-import duckdb
 import pandas as pd
-import pyarrow.parquet as pq
 from quant_calendar import expiries
 from quant_publication import lake_consistent_read
+from quant_workspace import IST, ROOT
 
-IST = 'Asia/Kolkata'
-ROOT = Path(__file__).resolve().parent / 'data_lake'
 ROLLING_OPTION_OFFSETS = (-3, -2, -1, 0, 1, 2, 3)
 ROLLING_WING_OFFSETS = tuple(offset for offset in ROLLING_OPTION_OFFSETS if abs(offset) > 1)
 
@@ -34,9 +30,11 @@ def uncovered_date_ranges(start, end, covered):
 
 
 class QuantDataLake:
-    def __init__(self, root=ROOT):
+    def __init__(self, root=ROOT, *, connection=None):
+        import duckdb
+
         self.root = Path(root)
-        self.db = duckdb.connect()
+        self.db = duckdb.connect() if connection is None else connection
         self.db.execute("SET TimeZone='Asia/Kolkata'")
         self.refresh()
 
@@ -86,6 +84,8 @@ class QuantDataLake:
         source='SELECT * FROM read_parquet(?, union_by_name=true) WHERE timestamp >= ? AND timestamp < ?'
         sql=source+' ORDER BY timestamp'
         if timeframe not in ('1m','1d'):
+            import pyarrow.parquet as pq
+
             minutes=int(timeframe[:-1])
             names=pq.read_schema(files[0]).names
             aggregates=['first(open ORDER BY timestamp) AS open','max(high) AS high',
@@ -124,6 +124,8 @@ class QuantDataLake:
 
     def _option_source(self, files):
         # Older rolling partitions deliberately have no resolved expiry date.
+        import pyarrow.parquet as pq
+
         names = set().union(*(pq.read_schema(f).names for f in files))
         expiry = 'CAST(CAST(contract_expiry AS DATE) AS VARCHAR)' if 'contract_expiry' in names else 'NULL::VARCHAR'
         optional = {'expiry_flag': 'NULL::VARCHAR', 'expiry_code': 'NULL::INTEGER',

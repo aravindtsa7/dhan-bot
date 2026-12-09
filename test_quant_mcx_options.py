@@ -98,7 +98,7 @@ class MCXOptionsTests(unittest.TestCase):
     def test_mcx_ltp_segment_refresh_and_fallback(self, refresh, credentials, sleep):
         self.broker.side_effect = [(401, {}), (200, {'data': {'MCX_COMM': {'100': {'last_price': 120.5}}}}),
                                    (None, {'error': 'ConnectionError'})]
-        with patch.object(mcx, 'time') as clock:
+        with patch.object(mcx, 'time') as clock, patch('quant_mcx_options_ui.market_quotes', side_effect=mcx.fetch_mcx_market_ltps):
             clock.monotonic.return_value = 10
             self.assertEqual(mcx.fetch_mcx_option_ltp(100), 120.5)
             refresh.assert_called_once_with('client', 'expired')
@@ -109,20 +109,11 @@ class MCXOptionsTests(unittest.TestCase):
             clock.monotonic.return_value += 1
             self.assertIsNone(mcx.fetch_mcx_option_ltp(100))
 
-    def test_publication_lock_retries_a_concurrent_mcx_ledger_read(self):
+    def test_snapshot_reads_committed_mcx_state_while_writer_is_reserved(self):
         mcx.place_mcx_manual_order(self.ce, ltp=120, root=self.root)
-        retrying = Event()
-
-        def backoff(low, high):
-            retrying.set()
-            return .015
-
-        with ThreadPoolExecutor(1) as reader, patch('quant_publication.uniform', side_effect=backoff):
+        with ThreadPoolExecutor(1) as reader:
             with publication_lock(self.root, mcx.MCX_LEDGER.manual_namespace):
-                result = reader.submit(mcx.load_mcx_manual_positions, self.root)
-                self.assertTrue(retrying.wait(2))
-                self.assertFalse(result.done())
-            position, = result.result(timeout=2)
+                position, = reader.submit(mcx.load_mcx_manual_positions, self.root).result(timeout=2)
         self.assertEqual(position['status'], 'OPEN')
 
     def test_monitor_fragments_skip_busy_publication_frames(self):
@@ -159,7 +150,7 @@ class MCXOptionsTests(unittest.TestCase):
             self.assertFalse(app.exception)
             return [metric.value for metric in app.metric if metric.label == label]
 
-        with patch.object(mcx, 'time') as clock:
+        with patch.object(mcx, 'time') as clock, patch('quant_mcx_options_ui.market_quotes', side_effect=mcx.fetch_mcx_market_ltps):
             clock.monotonic.return_value = 10
             app.run()
             self.assertEqual(marks('Live LTP'), ['₹121.00', '₹140.00'])
@@ -362,7 +353,7 @@ class MCXOptionsTests(unittest.TestCase):
         self.assertEqual(mcx.load_mcx_manual_positions(self.root)[0]['status'], 'CLOSED')
         self.assertEqual(mcx.load_mcx_baskets(self.root)[0]['status'], 'CLOSED')
 
-    @patch('quant_manual_options.fetch_market_ltps')
+    @patch('quant_mcx_options_ui.market_quotes')
     @patch('quant_ce_pe_basket.start_basket_monitor')
     def test_mcx_tabs_paper_orders_and_live_confirmation(self, monitor, feed):
         feed.side_effect = lambda keys, **kwargs: {key: ENTRY[key] for key in keys if key in ENTRY}

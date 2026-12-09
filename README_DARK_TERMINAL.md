@@ -1,15 +1,54 @@
 # Indian Market Research Lake — Dark Terminal
 
 ```powershell
-.venv\Scripts\python.exe -m streamlit run quant_ui.py --server.port 8501
+.venv\Scripts\python.exe -m quant_service --server.port 8501
 ```
 
 Open <http://127.0.0.1:8501>. The eight pages are Overview, Data Lake,
 Data Quality, Backtests (default), Reports, Live Paper Trading, CE-PE Basket, and MCX Options. Strategy
-selection and tuning live directly on Backtests. The compact ticker shows the
-last stored index close/change, with its historical timestamp in the tooltip;
-DhanHQ / Parquet / IST pills identify the infrastructure, not a live quote feed.
-An empty lake shows unavailable values. No demo prices or strategies are supplied.
+selection and tuning live directly on Backtests. The ticker shows Dhan index
+quotes when available. The sidebar shows the observed public IPv4, the result of
+a read-only funds check, and the last square-off watcher heartbeat.
+
+## EC2 Ubuntu service
+
+Use a dedicated service user with write access to the checkout's `data_lake`
+and access to a private `.env` file at the checkout root. Serve Streamlit over
+loopback. The service entry point starts the watcher even before the first browser
+session.
+
+```ini
+[Unit]
+Description=Dhan trading terminal and square-off watcher
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=dhan
+WorkingDirectory=/opt/dhan-bot
+Environment=DHAN_IPV4_ONLY=1
+ExecStart=/opt/dhan-bot/.venv/bin/python -m quant_service --server.port=8501
+Restart=on-failure
+RestartSec=3
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Create the virtual environment with Python 3.12 and install `requirements.txt`.
+Use a persistent local filesystem for `data_lake/paper_trades`, or set
+`QUANT_TRADING_ROOT` to a persistent absolute path. Run one service against that
+ledger. Keep the host clock synchronized for TOTP and IST cutoffs. Match the
+sidebar's outbound IPv4 to the EC2 Elastic IP or NAT egress IP you registered at
+Dhan, then verify account access and order reconciliation with Dhan's sandbox
+before enabling real-money use. [Dhan static IP support](https://dhan.co/support/platforms/dhanhq-api/)
+
+An ambiguous submission remains pending under its saved correlation ID. An
+operator can compare that ID with the Dhan order book before taking further
+action. The watcher uses **15:15 IST** for equity and **23:15 IST** for MCX by
+default. A valid token and heartbeat do not attest to account permissions,
+exchange availability, or the result of an actual order.
 
 ## Configure, simulate, save
 

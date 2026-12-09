@@ -44,9 +44,11 @@ class ManualOptionsTests(unittest.TestCase):
         self.contract = manual.resolve_option_contract('NIFTY', '2099-12-01', 24000, 'CE',
                                                       lake_root=self.lake)
         for method in ('get', 'post', 'delete'):
-            mock = patch(f'quant_manual_options.requests.{method}', side_effect=AssertionError('Unexpected HTTP'))
-            setattr(self, method, mock.start())
-            self.addCleanup(mock.stop)
+            setattr(self, method, Mock(side_effect=AssertionError('Unexpected HTTP')))
+        transport = patch('quant_manual_options.dhan_request',
+                          side_effect=lambda method, url, **kw: getattr(self, method.lower())(url, **kw))
+        transport.start()
+        self.addCleanup(transport.stop)
 
     def test_exact_weekly_monthly_and_exchange_resolution(self):
         self.assertEqual(manual.list_option_expiries('NIFTY', lake_root=self.lake, as_of='2099-11-27'),
@@ -271,11 +273,11 @@ class ManualOptionsTests(unittest.TestCase):
         self.assertEqual(self.post.call_args.kwargs['json']['quantity'], 30)
         self.delete.assert_called_once()
 
-    @patch('quant_manual_options.fetch_market_ltps')
-    @patch('quant_manual_options.start_manual_monitor')
+    @patch('quant_live_ui.market_quotes')
+    @patch('quant_paper_ui.watcher')
     def test_ticket_atm_pe_buy_exit_and_live_confirmation(self, monitor, quotes):
         prices = {('IDX_I', '13'): 24010, ('NSE_FNO', '100'): 100, ('NSE_FNO', '102'): 112}
-        quotes.side_effect = lambda keys: {key: prices[key] for key in keys if key in prices}
+        quotes.side_effect = lambda keys, **kwargs: {key: prices[key] for key in keys if key in prices}
         app = AppTest.from_string('from quant_paper_ui import render_manual_option_ticket\n'
                                   f'render_manual_option_ticket({str(self.lake)!r})', default_timeout=10).run()
         self.assertFalse(app.exception)
@@ -292,7 +294,7 @@ class ManualOptionsTests(unittest.TestCase):
         self.assertFalse(app.exception)
         position, = manual.load_manual_positions(self.root)
         self.assertEqual((position['sl_tp_unit'], position['target_profit']), ('POINTS', 5))
-        monitor.assert_called_once_with(self.root)
+        monitor.assert_called_once_with(str(self.root))
         app.number_input(key=f"manual_edit_target_{position['id']}").set_value(7.0)
         next(button for button in app.button if button.label == 'Update Target / SL').click().run()
         self.assertEqual(manual.load_manual_positions(self.root)[0]['target_profit'], 7)

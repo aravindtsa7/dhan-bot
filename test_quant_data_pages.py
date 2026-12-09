@@ -1,7 +1,6 @@
 """Self-contained data workspace fixtures. No local lake or network required."""
 from copy import deepcopy
 from datetime import date
-import hashlib
 import io
 import json
 from pathlib import Path
@@ -181,7 +180,7 @@ class QualityTests(LakeFixture):
         self.assertTrue(report['findings'])
 
     def test_changed_manifest_during_audit_is_not_current(self):
-        r=self.add();self.calendar()
+        self.add();self.calendar()
         original=_hash_file
         def changed(path):
             self.manifest['changed_during_audit']=True;self.save()
@@ -383,21 +382,19 @@ class SyncResilienceTests(LakeFixture):
         env_file.write_text('DHAN_CLIENT_ID=1100000001\nDHAN_ACCESS_TOKEN=expired-token\nDHAN_PIN=123456\nDHAN_TOTP_SECRET=JBSWY3DPEHPK3PXP\n',encoding='utf-8')
         api=object.__new__(step2_build_data_lake.API)
         api.rate_lock=threading.Lock();api.auth_lock=threading.Lock();api.last=0;api.calls=0;api.refreshes=0
-        api.session=Mock(headers={'access-token':'expired-token','client-id':'1100000001'})
+        api.headers={'access-token':'expired-token','client-id':'1100000001'}
         r_401=Mock(status_code=401,ok=False);r_401.json.return_value={'errorCode':'DH-901','errorMessage':'Invalid Token'}
         r_200=Mock(status_code=200,ok=True);r_200.json.return_value={'status':'success','data':{'timestamp':[1761191100]}}
         with patch.object(step2_build_data_lake,'ENV_FILE',env_file), \
                 patch.dict('os.environ',{'DHAN_CLIENT_ID':'1100000001','DHAN_ACCESS_TOKEN':'expired-token','DHAN_PIN':'123456','DHAN_TOTP_SECRET':'JBSWY3DPEHPK3PXP'},clear=True), \
-                patch('step2_build_data_lake.requests.post',side_effect=[r_401,r_200]) as post_mock, \
-                patch('step2_build_data_lake.new_access_token',return_value='totp-refreshed-token') as totp_mock, \
-                patch('step2_build_data_lake.set_key') as set_key_mock:
+                patch('step2_build_data_lake.dhan_request',side_effect=[r_401,r_200]) as post_mock, \
+                patch('step1_health_check.new_access_token',return_value='totp-refreshed-token') as totp_mock:
             out=api.post('/charts/intraday',{'securityId':'13'})
             self.assertEqual(out,{'timestamp':[1761191100]})
             self.assertEqual(post_mock.call_count,2)
             totp_mock.assert_called_once()
-            self.assertEqual(api.session.headers['access-token'],'totp-refreshed-token')
-            self.assertEqual(os.environ['DHAN_ACCESS_TOKEN'],'totp-refreshed-token')
-            set_key_mock.assert_called_once_with(str(env_file),'DHAN_ACCESS_TOKEN','totp-refreshed-token')
+            self.assertEqual(api.headers['access-token'],'totp-refreshed-token')
+            self.assertIn('totp-refreshed-token', env_file.read_text(encoding='utf-8'))
 
     def test_non_auth_errors_never_trigger_false_auth_abort_and_rolling_dh905_falls_back_to_daily(self):
         import threading
@@ -419,10 +416,10 @@ class SyncResilienceTests(LakeFixture):
         # 2) Multi-day /charts/rollingoption DH-905 automatically falls back to 1-day windows and deduplicates
         api=object.__new__(step2_build_data_lake.API)
         api.rate_lock=threading.Lock();api.auth_lock=threading.Lock();api.last=0;api.calls=0;api.refreshes=0
-        api.session=Mock(headers={'access-token':'tok','client-id':'cid'})
+        api.headers={'access-token':'tok','client-id':'cid'}
         ts_22=int(pd.Timestamp('2026-10-22 09:15',tz='Asia/Kolkata').timestamp())
         ts_23=int(pd.Timestamp('2026-10-23 09:15',tz='Asia/Kolkata').timestamp())
-        def fake_post(url,headers=None,json=None,timeout=None,allow_redirects=False):
+        def fake_post(method,url,headers=None,json=None,timeout=None,allow_redirects=False):
             lo,hi=json['fromDate'],json['toDate']
             resp=Mock()
             if (pd.Timestamp(hi)-pd.Timestamp(lo)).days>1:
@@ -436,19 +433,18 @@ class SyncResilienceTests(LakeFixture):
                                                   'close':[101.,102.],'volume':[10,20],'oi':[100,200],'iv':[15.,16.],
                                                   'spot':[24000.,24050.],'strike':[24000.,24000.]},'pe':None}}
             return resp
-        with patch('step2_build_data_lake.requests.post',side_effect=fake_post), \
+        with patch('step2_build_data_lake.dhan_request',side_effect=fake_post), \
                 patch('step2_build_data_lake.time.sleep'):
             merged=api.post('/charts/rollingoption',{'fromDate':'2026-10-22','toDate':'2026-10-24','drvOptionType':'CALL'})
         self.assertEqual(merged['ce']['timestamp'],[ts_22,ts_23])
 
     def test_rolling_daily_fallback_skips_holiday_dh905_days_and_returns_valid_days(self):
         import threading
-        from unittest.mock import Mock
         import step2_build_data_lake
         from step1_health_check import CheckError
         api=object.__new__(step2_build_data_lake.API)
         api.rate_lock=threading.Lock();api.auth_lock=threading.Lock();api.last=0;api.calls=0;api.refreshes=0
-        api.session=Mock(headers={'access-token':'tok','client-id':'cid'})
+        api.headers={'access-token':'tok','client-id':'cid'}
         holiday=date(2026,10,28)  # weekday exchange holiday rejected by provider
         calls=[]
         def stamp(d):return int(pd.Timestamp(f'{d} 09:15',tz='Asia/Kolkata').timestamp())

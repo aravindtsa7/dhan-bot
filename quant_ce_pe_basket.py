@@ -1,5 +1,5 @@
 """Paired option entries, combined P&L and a server-side square-off monitor."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from functools import lru_cache
@@ -7,18 +7,15 @@ import json
 import logging
 from pathlib import Path
 import re
-from threading import Event, Lock, RLock, Thread
+from threading import Event, Lock, Thread
 import time
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pandas as pd
 
-from quant_backtester import fees
-from quant_calendar import expiries, regular_session
-from quant_lake import QuantDataLake, rolling_moneyness
+from quant_lake import rolling_moneyness
 import quant_manual_options as manual
 from quant_publication import _json as atomic_json, assert_publication_ready, publication_lock, recover_publication
-from quant_run_data import verify_files
 
 FILE = manual.EQUITY_LEDGER.baskets
 SIDES = ('PE', 'CE')
@@ -27,14 +24,14 @@ ENTRY_FILL_GRACE = 15
 EXIT_RETRY_DELAY = 5
 EXIT_ATTEMPTS = 3
 EXIT_PENDING_TIMEOUT = 30
-EQUITY_EOD_EXIT_TIME = '15:15'
-MCX_EOD_EXIT_TIME = '23:15'
+EQUITY_EOD_EXIT_TIME = manual.EQUITY_EOD_EXIT_TIME
+MCX_EOD_EXIT_TIME = manual.MCX_EOD_EXIT_TIME
 POLL_SECONDS = 1.0
 _registry_lock = Lock()
-_locks = {}
 _monitors = {}
 _marks = {}
 _monitor_errors = {}
+_monitor_heartbeat = {}
 _log = logging.getLogger(__name__)
 
 
@@ -44,9 +41,7 @@ def _root(root, lake_root=manual.LAKE):
 
 @contextmanager
 def _writer(root, ledger):
-    with _registry_lock:
-        lock = _locks.setdefault((root, ledger), RLock())
-    with lock, publication_lock(root, ledger.basket_namespace):
+    with publication_lock(root, ledger.basket_namespace):
         yield
 
 
@@ -61,10 +56,7 @@ def _read(root, ledger=manual.EQUITY_LEDGER):
 
 
 def _snapshot(root, ledger):
-    if not (root / ledger.baskets).is_file():
-        return []
-    with publication_lock(root, ledger.basket_namespace):
-        return _read(root, ledger)
+    return _read(root, ledger)
 
 
 def _key(leg):
@@ -153,13 +145,6 @@ def _finish(basket, now):
                   estimated_charges=value['estimated_charges'], error=None)
 
 
-def _parallel(function, items):
-    if len(items) < 2:
-        return [function(item) for item in items]
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        return list(pool.map(function, items))
-
-
 def _fill_leg(leg):
     manual._fill_status(leg)
     if leg.get('external_closed_qty'):
@@ -178,15 +163,19 @@ def _submit_pair(path, baskets, basket, orders, side, credentials):
         work.append(order)
     # Write both correlation IDs before either request. No blind retries after a timeout.
     atomic_json(path, baskets)
-    responses = _parallel(lambda order: manual._request('POST', '/orders', client, token, order['request']), work)
-    for order, (code, body) in zip(work, responses):
-        manual.apply_live_submission(order, code, body)
-        order['http_status'] = code
-        if order['status'] == 'REJECTED' and isinstance(body, dict):
-            order['broker_error'] = str(body.get('errorCode') or body.get('errorMessage') or body.get('error') or '')[:120]
-    for leg in basket['legs'].values():
-        _fill_leg(leg)
-    atomic_json(path, baskets)
+    auth_rejected = False
+    with ThreadPoolExecutor(max_workers=len(work), thread_name_prefix='dhan-basket-order') as pool:
+        responses = {pool.submit(manual._request, 'POST', '/orders', client, token, order['request']): order
+                     for order in work}
+        for response in as_completed(responses):
+            code, body = response.result()
+            manual.apply_live_submission(responses[response], code, body)
+            auth_rejected |= manual._auth_rejected(code, body)
+            for leg in basket['legs'].values():
+                _fill_leg(leg)
+            atomic_json(path, baskets)
+    if auth_rejected:
+        manual._refresh_token(client, token)
 
 
 def _refresh_live(basket, credentials):
@@ -232,7 +221,9 @@ def _entry_complete(basket, credentials, now):
     for order in entries:
         if (order['status'] not in manual.TERMINAL and order.get('id') and
                 now - order.get('cancel_attempted_at', 0) >= EXIT_RETRY_DELAY):
-            manual._request('DELETE', manual.live_order_path(order), client, token)
+            path = manual.live_order_path(order)
+            code, body = manual._request('DELETE', path, client, token)
+            manual.record_broker_failure(order, 'DELETE', path, code, body)
             order['cancel_attempted_at'] = now
     if any(order['status'] not in manual.TERMINAL for order in entries):
         basket['error'] = 'Waiting for Dhan to confirm both entry orders before unwinding.'
@@ -265,6 +256,11 @@ def _pending_exit(leg):
     return next((order for order in leg['exit_orders'] if order['status'] not in manual.TERMINAL), None)
 
 
+def broker_failure_text(basket):
+    return ' / '.join(f'{side} {details}' for side, leg in basket['legs'].items()
+                      if (details := manual.position_failure_text(leg)))
+
+
 def _exit_messages(basket, now):
     messages = []
     for side, leg in basket['legs'].items():
@@ -283,7 +279,8 @@ def _exit_messages(basket, now):
                 f"Open qty {leg['quantity']} after {len(orders)} SELL attempts. Check Dhan before retrying.")
         elif leg['quantity'] and orders and not message:
             last = orders[-1]
-            detail = f" ({last['broker_error']})" if last.get('broker_error') else ''
+            broker_failure = manual.broker_failure_text(last)
+            detail = f' ({broker_failure})' if broker_failure else ''
             message = f"SELL {last['status']}{detail}. Open qty {leg['quantity']}. Automatic retry scheduled."
         if message:
             messages.append(f'{side} {message}')
@@ -354,7 +351,7 @@ def enter_ce_pe_basket(underlying, expiry, ce_strike, pe_strike, lots=1, product
                        trailing_lock_floor_inr=None, include_charges_buffer=False, mode='PAPER', *,
                        ce_order_type=None, pe_order_type=None, live_confirmed=False,
                        root=None, lake_root=manual.LAKE, master_path=None, quotes=None,
-                       ledger=manual.EQUITY_LEDGER, resolve_contract=None, eod_exit_time=None):
+                       ledger=manual.EQUITY_LEDGER, resolve_contract=None, eod_exit_time=None, intent_id=None):
     """Validate the entire ticket before opening either leg."""
     expiry = date.fromisoformat(str(expiry)).isoformat()
     lots = manual._integer(lots)
@@ -390,6 +387,13 @@ def enter_ce_pe_basket(underlying, expiry, ce_strike, pe_strike, lots=1, product
         raise ValueError('CE and PE must resolve to distinct contracts.')
 
     root = _root(root, lake_root)
+    basket_id = UUID(str(intent_id)).hex if intent_id is not None else uuid4().hex
+    # A repeated UI intent can return the recorded submission even when fresh
+    # quotes are no longer available.
+    if intent_id is not None:
+        existing = next((item for item in _snapshot(root, ledger) if item['id'] == basket_id), None)
+        if existing is not None:
+            return _replay_intent(existing, mode, credentials)
     quotes = fetch_basket_quotes(legs.values(), live=mode == 'LIVE') if quotes is None else quotes
     now = time.time()
     for leg in legs.values():
@@ -402,7 +406,7 @@ def enter_ce_pe_basket(underlying, expiry, ce_strike, pe_strike, lots=1, product
         leg['entry_order'] = (manual.new_live_order('basket', quantity) if credentials else
                               manual._filled_order(quantity, ltp))
         manual._fill_status(leg)
-    basket = dict(id=uuid4().hex, legs=legs, mode=mode, product=product_type, underlying=underlying.upper(),
+    basket = dict(id=basket_id, legs=legs, mode=mode, product=product_type, underlying=underlying.upper(),
                   expiry=expiry, lots=lots, target_profit_inr=target, max_loss_inr=loss,
                   trailing_lock_trigger_inr=trigger, trailing_lock_floor_inr=floor, trailing_armed=False,
                   include_charges_buffer=bool(include_charges_buffer), opened_at=_stamp(now),
@@ -410,6 +414,10 @@ def enter_ce_pe_basket(underlying, expiry, ce_strike, pe_strike, lots=1, product
     basket['eod_exit_time'] = eod_exit_time if eod_exit_time is not None else _eod_time(basket)
     with _writer(root, ledger):
         baskets = _read(root, ledger)
+        if intent_id is not None:
+            existing = next((item for item in baskets if item['id'] == basket_id), None)
+            if existing is not None:
+                return _replay_intent(existing, mode, credentials)
         if credentials:
             basket['client_id'] = credentials[0]
             keys = {_key(leg) for leg in legs.values()}
@@ -419,13 +427,25 @@ def enter_ce_pe_basket(underlying, expiry, ce_strike, pe_strike, lots=1, product
                 raise ValueError('An open LIVE basket already uses one of these contracts and this product.')
         baskets.append(basket)
         if credentials:
-            _submit_pair(root / ledger.baskets, baskets, basket, [(side, leg['entry_order']) for side, leg in legs.items()],
-                         'BUY', credentials)
+            with publication_lock(root, ledger.manual_namespace):
+                recover_publication(root, ledger.manual_namespace, _locked=True)
+                if any(position.get('client_id') == credentials[0] and position['product'] == product_type and
+                       _key(position) in keys and position['entry_order']['status'] not in manual.TERMINAL
+                       for position in manual._read_positions(root, ledger)):
+                    raise ValueError('An unresolved LIVE manual buy uses one of these contracts and this product.')
+                _submit_pair(root / ledger.baskets, baskets, basket,
+                             [(side, leg['entry_order']) for side, leg in legs.items()], 'BUY', credentials)
             _entry_complete(basket, credentials, now)
             if basket.get('exit_reason'):
                 _live_exit(root, baskets, basket, credentials, now, ledger)
         atomic_json(root / ledger.baskets, baskets)
     return basket
+
+
+def _replay_intent(existing, mode, credentials):
+    if existing['mode'] != mode or existing.get('client_id') != (credentials[0] if credentials else None):
+        raise ValueError('This basket intent belongs to a different trading session.')
+    return existing
 
 
 def close_basket(basket_id, reason='MANUAL_EXIT', *, root=None, quotes=None, live_confirmed=False,
@@ -504,6 +524,8 @@ def evaluate_and_manage_baskets(root=None, *, quotes=None, ledger=manual.EQUITY_
                 if basket['mode'] == 'LIVE' and basket['status'] != 'ACTIVE':
                     credentials = _live_credentials(basket)
                     _refresh_live(basket, credentials)
+                    if not basket.get('exit_reason') and _eod_due(basket, now):
+                        _request_exit(basket, 'EOD_EXIT')
                     _entry_complete(basket, credentials, now)
                     if basket['status'] == 'EXIT_PENDING':
                         _live_exit(root, baskets, basket, credentials, now, ledger)
@@ -533,8 +555,8 @@ def evaluate_and_manage_baskets(root=None, *, quotes=None, ledger=manual.EQUITY_
 def _shared_watch_quotes(root):
     from quant_mcx_options import MCX_LEDGER, fetch_mcx_market_ltps, mcx_open_quote_keys
 
-    equity_manual = (manual.manual_watch_instruments(root) if (root / manual.EQUITY_LEDGER.positions).is_file()
-                     else set())
+    equity_positions = manual.load_manual_positions(root)
+    equity_manual = {_key(position) for position in equity_positions if manual._is_watched(position)}
     equity_baskets = [item for item in _snapshot(root, manual.EQUITY_LEDGER) if item['status'] == 'ACTIVE']
     equity_legs = {_key(leg) for item in equity_baskets for leg in item['legs'].values()}
     mcx_positions = (manual.load_manual_positions(root, ledger=MCX_LEDGER)
@@ -547,7 +569,8 @@ def _shared_watch_quotes(root):
     if not (mcx_watched or shared_equity or (mcx_keys and (equity_manual or equity_legs))):
         return None
     keys = equity_manual | equity_legs | mcx_keys
-    fresh_only = any(item['mode'] == 'LIVE' for item in equity_baskets + active_mcx_baskets)
+    fresh_only = (any(item['mode'] == 'LIVE' for item in equity_baskets + active_mcx_baskets) or
+                  any(p['mode'] == 'LIVE' and manual._is_watched(p) for p in equity_positions + mcx_positions))
     if mcx_keys:
         return fetch_mcx_market_ltps(keys, fresh_only=fresh_only)
     return manual.fetch_market_ltps(keys, fresh_only=True) if fresh_only else manual.fetch_market_ltps(keys)
@@ -583,6 +606,7 @@ def _monitor(root, stop, interval):
             _monitor_errors[root] = f"Auto-square-off check incomplete ({', '.join(errors)})."
         else:
             _monitor_errors.pop(root, None)
+        _monitor_heartbeat[root] = time.time()
         stop.wait(max(0, interval - (time.monotonic() - started)))
 
 
@@ -617,6 +641,7 @@ def stop_basket_monitor(root=None, *, timeout=10):
             for book in [key for key in _marks if key[0] == root]:
                 _marks.pop(book, None)
             _monitor_errors.pop(root, None)
+            _monitor_heartbeat.pop(root, None)
     return not thread.is_alive()
 
 
@@ -624,6 +649,10 @@ def basket_monitor_status(root=None):
     root = _root(root)
     running = _monitors.get(root)
     return bool(running and running[0].is_alive() and not running[1].is_set()), _monitor_errors.get(root)
+
+
+def basket_monitor_heartbeat(root=None):
+    return _monitor_heartbeat.get(_root(root))
 
 
 _LEDGER_COLUMNS = ('Date', 'CE Strike', 'PE Strike', 'CE Entry', 'CE Exit', 'PE Entry', 'PE Exit',
@@ -656,6 +685,7 @@ def _check_generation(lake, generation):
 
 
 def basket_backtest_coverage(underlying, *, lake_root=manual.LAKE):
+    from quant_lake import QuantDataLake
     """Find actual shared session dates and offsets from the committed lake."""
     root = Path(lake_root)
     generation = assert_publication_ready(root)
@@ -680,6 +710,8 @@ def basket_backtest_coverage(underlying, *, lake_root=manual.LAKE):
 
 
 def _history_inputs(underlying, start, end, entry, exit_min, lake_root):
+    from quant_lake import QuantDataLake
+    from quant_run_data import verify_files
     root = Path(lake_root)
     generation = assert_publication_ready(root)
     with QuantDataLake(root) as lake:
@@ -708,6 +740,7 @@ def _history_inputs(underlying, start, end, entry, exit_min, lake_root):
 
 @lru_cache(maxsize=6)
 def _inferred_expiries(underlying, cycle):
+    from quant_calendar import expiries, regular_session
     if underlying != 'BANKNIFTY' and cycle == 'WEEK':
         return expiries(underlying)
     if underlying != 'BANKNIFTY':
@@ -779,6 +812,8 @@ def _entry_quotes(rows, day, minute, offsets):
 
 def _session_backtest(day, options, offsets, underlying, expiry_only,
                       inferred_expiry, entry, exit_min, lots, rules, charge_buffer):
+    from quant_backtester import fees
+
     if options is None:
         return None if expiry_only and inferred_expiry and inferred_expiry != day else 'No option candles'
     rows = list(options.itertuples(index=False))

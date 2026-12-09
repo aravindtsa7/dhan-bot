@@ -2,7 +2,6 @@
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-import json
 import math
 import os
 import struct
@@ -10,6 +9,7 @@ import time
 from zoneinfo import ZoneInfo
 import pandas as pd
 import requests
+from quant_dhan_http import request as dhan_request
 
 IST=ZoneInfo('Asia/Kolkata')
 MASTER_URL='https://images.dhan.co/api-data/api-scrip-master-detailed.csv'
@@ -95,7 +95,7 @@ def master_path(root,now):
     if candidates: path=max(candidates,key=lambda p:p.stat().st_mtime)
     else:
         try:
-            response=requests.get(MASTER_URL,timeout=(10,45),allow_redirects=False)
+            response=dhan_request('GET',MASTER_URL,timeout=(10,45))
             if response.status_code!=200: raise FeedError('MASTER_HTTP_FAILURE')
             tmp=local.with_suffix('.tmp'); tmp.write_bytes(response.content)
             header=pd.read_csv(tmp,nrows=0)
@@ -170,8 +170,8 @@ def warmup(client_id,token,asset,now,history_days=0):
         instrument='INDEX' if asset.segment==0 else 'OPTIDX' if asset.option_type else 'FUTCOM',interval='1',oi=asset.segment!=0,fromDate=start.strftime('%Y-%m-%d %H:%M:%S'),toDate=end.strftime('%Y-%m-%d %H:%M:%S'))
     for attempt in range(3):
         try:
-            r=requests.post('https://api.dhan.co/v2/charts/intraday',json=payload,
-                headers={'access-token':token,'client-id':client_id},timeout=(5,15),allow_redirects=False)
+            r=dhan_request('POST','https://api.dhan.co/v2/charts/intraday',json=payload,
+                headers={'access-token':token,'client-id':client_id},timeout=(5,15))
         except requests.RequestException: raise FeedError('WARMUP_NETWORK_FAILURE') from None
         if r.status_code==429 or r.status_code>=500:
             if attempt<2: time.sleep(2**attempt); continue

@@ -178,6 +178,7 @@ class WeeklyChainTests(unittest.TestCase):
 
     def test_wider_ingestion_requests_all_42_index_streams(self):
         builder = Builder.__new__(Builder)
+        builder.manifest = {'chunks': {}}
         builder.start, builder.end = date(2025, 1, 1), date(2025, 1, 2)
         builder.chunk = Mock()
         builder.options(dict(instrument='NIFTY', security_id='13'), wing=10)

@@ -4,12 +4,10 @@ Run: .venv/Scripts/python.exe -u step2_build_data_lake.py
 End date is exclusive; defaults to today IST, excluding the current session.
 """
 import argparse
-import calendar
 import contextlib
 from datetime import date, datetime, timedelta
 import hashlib
 import json
-import logging
 import os
 from pathlib import Path
 import random
@@ -22,10 +20,10 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 import requests
-from dotenv import load_dotenv, set_key
-import pyotp
-from step1_health_check import error_code, unwrap, new_access_token, AUTH_CODES, CheckError
-from quant_lake import (QuantDataLake, summary, ROOT, IST, ROLLING_OPTION_OFFSETS,
+from step1_health_check import error_code, unwrap, CheckError
+from quant_dhan_auth import AUTH_CODES, credentials, refresh_access_token
+from quant_dhan_http import request as dhan_request
+from quant_lake import (summary, ROOT, IST, ROLLING_OPTION_OFFSETS,
                         rolling_moneyness, uncovered_date_ranges)
 
 FIELDS=['open','high','low','close','volume','oi','iv','spot','strike']
@@ -130,13 +128,11 @@ def writer_lock(root, timeout=0.0):
 
 class API:
     def __init__(self):
-        load_dotenv(ENV_FILE,override=True)
-        logging.disable(logging.CRITICAL)
-        self.session=requests.Session();self.last=0;self.retry_after=0;self.refreshes=0;self.calls=0
-        self.rate_lock=threading.Lock()
-        self.auth_lock=threading.Lock()
-        self.session.headers.update({'access-token':os.getenv('DHAN_ACCESS_TOKEN',''),
-                                     'client-id':os.getenv('DHAN_CLIENT_ID','')})
+        self.last = self.retry_after = self.refreshes = self.calls = 0
+        self.rate_lock = threading.Lock()
+        self.auth_lock = threading.Lock()
+        client, token = credentials(ENV_FILE)
+        self.headers = {'client-id': client, 'access-token': token}
 
     def _post_once(self,endpoint,payload):
         auth_lock=getattr(self,'auth_lock',None) or threading.Lock()
@@ -147,35 +143,23 @@ class API:
                 time.sleep(max(0,earliest-time.monotonic()))
                 self.last=time.monotonic();self.calls+=1
             try:
-                headers=dict(self.session.headers)
-                post_fn=self.session.post if isinstance(getattr(self,'session',None),requests.Session) and not hasattr(requests.post,'assert_called') else requests.post
-                r=post_fn('https://api.dhan.co/v2'+endpoint,headers=headers,json=payload,timeout=(10,60),allow_redirects=False)
+                headers = dict(self.headers)
+                r = dhan_request('POST', 'https://api.dhan.co/v2' + endpoint, headers=headers, json=payload, timeout=(10,60))
                 try: body=r.json()
                 except ValueError: body={}
                 code=error_code(body,'')
                 if code in AUTH_CODES or code=='806' or r.status_code in (401,403):
                     with auth_lock:
-                        load_dotenv(ENV_FILE,override=True)
-                        if headers.get('access-token')!=self.session.headers.get('access-token'):continue
-                        disk_token=(os.getenv('DHAN_ACCESS_TOKEN') or '').strip()
-                        client_id=(os.getenv('DHAN_CLIENT_ID') or self.session.headers.get('client-id') or '').strip()
-                        if client_id:self.session.headers['client-id']=client_id
-                        if disk_token and disk_token!=headers.get('access-token'):
-                            self.session.headers['access-token']=disk_token
+                        if headers != self.headers:
                             continue
-                        pin=(os.getenv('DHAN_PIN') or '').strip()
-                        secret=(os.getenv('DHAN_TOTP_SECRET') or '').strip()
-                        refreshes=getattr(self,'refreshes',0)
-                        if refreshes<1 and client_id and pin and secret:
-                            try:
-                                token=new_access_token(client_id,pin,pyotp.TOTP(secret))
-                            except CheckError as exc:
-                                raise provider_error(exc.code or 'AUTH',body,headers,getattr(exc,'detail',None) or 'Token auto-refresh failed; check DHAN_PIN and DHAN_TOTP_SECRET') from None
-                            self.session.headers['access-token']=token
-                            os.environ['DHAN_ACCESS_TOKEN']=token
-                            set_key(str(ENV_FILE),'DHAN_ACCESS_TOKEN',token)
-                            self.refreshes=refreshes+1
-                            continue
+                        client_id = headers.get('client-id')
+                        refreshes = getattr(self, 'refreshes', 0)
+                        if refreshes < 1 and client_id:
+                            token = refresh_access_token(client_id, headers.get('access-token', ''), ENV_FILE)
+                            if token:
+                                self.headers['access-token'] = token
+                                self.refreshes = refreshes + 1
+                                continue
                         if code=='806':
                             raise provider_error('806',body,headers)
                         detail='Authentication failed after token refresh' if refreshes>=1 else None
@@ -455,7 +439,7 @@ class Builder:
         cache=self.root/'scrip_master';cache.mkdir(exist_ok=True)
         p=cache/'master.csv'
         if not p.exists() or time.time()-p.stat().st_mtime>86400:
-            r=requests.get(MASTER_URL,timeout=(10,60));r.raise_for_status()
+            r=dhan_request('GET',MASTER_URL,timeout=(10,60));r.raise_for_status()
             tmp=p.with_suffix('.tmp');tmp.write_bytes(r.content);os.replace(tmp,p)
         df=pd.read_csv(p,low_memory=False)
         atomic_json(cache/'source.json',dict(url=MASTER_URL,sha256=digest(p),fetched_epoch=p.stat().st_mtime))

@@ -8,7 +8,7 @@ import re
 import shutil
 import tempfile
 
-from dotenv import dotenv_values, load_dotenv
+from dotenv import load_dotenv
 import pandas as pd
 
 from quant_coverage import PRODUCTS, session_cutoff
@@ -174,10 +174,10 @@ def build_plan(root, selection, start=None, end=None, *, latest=False, skip=True
 
 def discover_contracts(products, start):
     """Public current instrument master, only during an explicit sync action."""
-    import requests
+    from quant_dhan_http import request as dhan_request
     import io
     from step2_build_data_lake import MASTER_URL
-    response=requests.get(MASTER_URL,timeout=(10,60),allow_redirects=False);response.raise_for_status()
+    response=dhan_request('GET',MASTER_URL,timeout=(10,60));response.raise_for_status()
     frame=pd.read_csv(io.BytesIO(response.content),low_memory=False)
     frame=frame[(frame.EXCH_ID=='MCX')&(frame.INSTRUMENT=='FUTCOM')&frame.SYMBOL_NAME.isin(products)]
     frame=frame[pd.to_datetime(frame.SM_EXPIRY_DATE).dt.date>=pd.Timestamp(start).date()]

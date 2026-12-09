@@ -3,47 +3,33 @@ from datetime import date
 from html import escape
 import json
 from pathlib import Path
-import pandas as pd
-import plotly.graph_objects as go
-from plotly.subplots import make_subplots
 import streamlit as st
 
-from quant_backtester import OUT, run_backtest, REMOVED_STRATEGIES
-from quant_lake import ROOT, IST, QuantDataLake
-from quant_paper_ui import render_live_paper_room, render_manual_option_ticket
-from quant_ce_pe_basket import FILE as BASKET_LEDGER, start_basket_monitor
-from quant_ce_pe_basket_ui import render_ce_pe_basket_page
-from quant_manual_options import POSITIONS as MANUAL_LEDGER
-from quant_mcx_options import MCX_LEDGER
-from quant_mcx_options_ui import render_mcx_options_page
-from quant_data_ui import render_data_lake, render_data_quality, checked_label
-from quant_data_quality import read_document, fingerprint, file_fingerprint
-from quant_terminal import (PAGES, INSTRUMENT_LABELS, STRATEGY_LABELS, STRATEGY_NOTES,
-                            INTERVALS, EXITS, build_config, lake_snapshot, load_registry,
-                            save_result, save_strategy, form_values, read_json, load_saved_strategies, saved_strategy_path, instrument_defaults)
-try:
-    from quant_terminal import strategy_defaults
-except ImportError:  # a running Streamlit process may still hold the older module
-    from quant_strategy_defaults import strategy_defaults
-from quant_results import trade_ledger, ledger_html, trade_chart
-from quant_terminal import EXPIRY_EXITS
-from quant_deployment import render_strategy_deployment
+from quant_lake import ROOT
+from quant_workspace import IST, PAGES, lake_revision, trading_root
 
-st.set_page_config(page_title='Indian Market Research Lake', page_icon='📊', layout='wide', initial_sidebar_state='expanded')
-st.markdown('<style>'+Path(__file__).with_name('quant_terminal.css').read_text(encoding='utf-8')+'</style>', unsafe_allow_html=True)
-basket_root = ROOT / 'paper_trades'
-if any((basket_root / ledger).is_file() for ledger in
-       (BASKET_LEDGER, MANUAL_LEDGER, MCX_LEDGER.positions, MCX_LEDGER.baskets)):
-    start_basket_monitor(basket_root)
+st.set_page_config(page_title='Indian Market Research Lake', page_icon='📊', layout='wide', initial_sidebar_state='auto')
 
 
-@st.cache_data(ttl=120, show_spinner=False)
-def snapshot(root, evidence_token=None):
-    return lake_snapshot(root)
+@st.cache_resource(show_spinner=False)
+def terminal_css():
+    return Path(__file__).with_name('quant_terminal.css').read_text(encoding='utf-8')
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def snapshot(root, evidence_token):
+    from quant_data_ui import lake_metadata
+    from quant_terminal import lake_snapshot
+    return lake_snapshot(root, include_markets=False, metadata=lake_metadata(root))
+
+
+def workspace_snapshot():
+    return snapshot(str(ROOT), lake_revision(ROOT))
 
 
 @st.cache_data(ttl=15, show_spinner=False)
 def history(output):
+    from quant_terminal import load_registry
     return load_registry(output)
 
 
@@ -98,6 +84,7 @@ def coverage_card(data):
 
 
 def quality_card(data):
+    from quant_data_ui import checked_label
     state = data['quality_state']
     with st.container(border=True, key='quality'):
         card_title('🛡️ Data Quality', checked_label(state))
@@ -141,7 +128,9 @@ def recent_card(runs, search=''):
         else: st.info('No matching runs yet. Configure a backtest to create your first result.')
 
 
-def _latest_session_date(root=ROOT):
+@st.cache_data(ttl=300, show_spinner=False)
+def _latest_session_date(root, revision):
+    from quant_data_quality import read_document
     try:
         from quant_coverage import session_cutoff
         manifest, _ = read_document(Path(root) / 'ingestion_manifest.json')
@@ -159,7 +148,11 @@ def _latest_session_date(root=ROOT):
 
 
 def configure_card():
-    latest_date = max(date(2025, 1, 1), _latest_session_date(ROOT))
+    from quant_backtester import OUT, REMOVED_STRATEGIES, run_backtest
+    from quant_strategy_defaults import strategy_defaults
+    from quant_terminal import (INSTRUMENT_LABELS, STRATEGY_LABELS, STRATEGY_NOTES, INTERVALS, EXITS,
+                                EXPIRY_EXITS, build_config, form_values, save_strategy)
+    latest_date = max(date(2025, 1, 1), _latest_session_date(ROOT, lake_revision(ROOT)))
     max_date = max(latest_date, pd.Timestamp.now(tz=IST).date())
     initial_defaults = dict(instrument='NIFTY 50', strategy=next(iter(STRATEGY_LABELS)),
         period=(date(2025, 1, 1), latest_date), capital=100000, allocation='25%', interval='5 minutes',
@@ -323,6 +316,12 @@ def configure_card():
 
 
 def render_result(run_id=None, full=True, result=None):
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+    from quant_backtester import OUT, REMOVED_STRATEGIES
+    from quant_results import trade_ledger, ledger_html, trade_chart
+    from quant_terminal import read_json, save_result
+
     if result is None:
         path = Path(OUT) / 'runs' / run_id / 'result.json'
         if not path.exists():
@@ -344,7 +343,7 @@ def render_result(run_id=None, full=True, result=None):
             if frame is not None:
                 st.write(name.replace('_',' ').title())
                 st.dataframe(frame,hide_index=True)
-                st.download_button('Download stored '+name,frame.to_csv(index=False),run_id+'_'+name+'.csv',key='historical_removed_'+name)
+                st.download_button('Download stored '+name,lambda frame=frame: frame.to_csv(index=False),run_id+'_'+name+'.csv',key='historical_removed_'+name)
         return
     frames = result.get('_frames')
     def table(name):
@@ -423,16 +422,17 @@ def render_result(run_id=None, full=True, result=None):
             ledger = trade_ledger(trades,config)
             html(ledger_html(ledger))
             st.caption('Gross P&L is before slippage; Costs includes fees, taxes and slippage. Net P&L = Gross P&L − Costs. Return uses allocated capital.')
-            st.download_button('Export trade ledger CSV',ledger.to_csv(index=False),f'{run_id}_trades.csv','text/csv')
+            st.download_button('Export trade ledger CSV',lambda: ledger.to_csv(index=False),f'{run_id}_trades.csv','text/csv')
         with st.expander('Eligibility and execution evidence'):
             st.dataframe(pd.DataFrame(result.get('eligibility',[])),hide_index=True)
             st.dataframe(table('skipped_entries'),hide_index=True)
             st.write(result.get('limitations',[]))
-        st.download_button('Download run configuration',json.dumps(config,indent=2),f'{run_id}_config.json','application/json')
+        st.download_button('Download run configuration',lambda: json.dumps(config,indent=2),f'{run_id}_config.json','application/json')
 
 
 
 def load_saved(record):
+    from quant_backtester import REMOVED_STRATEGIES
     if record['config'].get('strategy') in REMOVED_STRATEGIES:
         st.session_state.removed_strategy_notice = 'Strategy removed: '+record['config']['strategy']+'. Saved configuration preserved; new runs disabled.'
         st.session_state.active_result = None
@@ -442,6 +442,7 @@ def load_saved(record):
 
 
 def render_saved(records, search):
+    from quant_backtester import REMOVED_STRATEGIES
     with st.container(border=True, key='saved'):
         card_title('Saved strategies', f'{len(records)} configurations')
         matched = [r for r in records if search.lower() in (r['name']+' '+r['config']['instrument']).lower()]
@@ -457,17 +458,11 @@ def render_saved(records, search):
             b.button('Load', key='load_'+record['strategy_id'], width='stretch', on_click=load_saved, args=(record,), disabled=removed)
 
 
-try:
-    manifest, _ = read_document(ROOT / 'ingestion_manifest.json')
-    evidence_token = (fingerprint(manifest), file_fingerprint(ROOT, manifest or {}),
-        tuple((p.stat().st_mtime_ns, p.stat().st_size) if p.exists() else None for p in
-              (ROOT / 'quality_report.json', ROOT / 'session_calendar.json')))
-    data = snapshot(str(ROOT), evidence_token)
-    registry = history(str(OUT))
-    registry['strategies'] = load_saved_strategies(saved_strategy_path(OUT))
-except (ValueError, OSError) as exc:
-    st.error(str(exc)); st.stop()
-runs = sorted(registry['runs'], key=lambda r: r.get('last_opened', r['created_at']), reverse=True)
+from quant_live_ui import index_tickers, readiness, watcher
+
+st.html('<style>' + terminal_css() + '</style>')
+TRADING_ROOT = trading_root(ROOT)
+watcher(str(TRADING_ROOT))
 st.session_state.setdefault('page', 'Backtests')
 if st.session_state.pop('reset_run_picker', False):
     for key in ('recent_run', 'report_run', 'search_run'): st.session_state.pop(key, None)
@@ -478,17 +473,13 @@ with st.sidebar:
     icons = {'Overview': '◫', 'Data Lake': '▤', 'Data Quality': '◇', 'Backtests': '▥', 'Reports': '▧',
              'Live Paper Trading': '◉', 'CE-PE Basket': '◈', 'MCX Options': '▦'}
     st.radio('Navigation', PAGES, key='page', format_func=lambda v: f'{icons[v]}   {v}', label_visibility='collapsed')
-    html('<div class="sidebar-footer"><span class="positive dot">LOCAL WORKSPACE</span><p>Historical research<br>Asia/Kolkata · IST</p></div>')
+    readiness(str(TRADING_ROOT))
 
 page = st.session_state.page
 search = ''
 if page != 'CE-PE Basket':
     with st.container(key='topbar'):
-        a, b, c = st.columns([6, 1.35, 1.55], vertical_alignment='center')
-        with a: search = st.text_input('Search', placeholder='Search datasets, strategies, or runs...', label_visibility='collapsed', key='search')
-        if page not in ('Data Lake', 'Data Quality'):
-            with b: html(f'<div class="lake-badge">● &nbsp; {"LOCAL LAKE" if data["available"] else "EMPTY LAKE"}</div>')
-            with c: html('<div class="profile"><span>AR</span><div>Researcher<small>Local workspace</small></div></div>')
+        search = st.text_input('Search', placeholder='Search datasets, strategies, or runs...', label_visibility='collapsed', key='search')
 
 titles = {'Overview': ('Workspace Overview', 'Indian markets • Research at a glance'),
           'Data Lake': ('Data Lab — Historical 1m Inventory & Backfill Engine', 'Manage 1-minute Parquet archives, sync completed sessions, or backfill rolling option strikes through ATM±3.'),
@@ -499,19 +490,27 @@ titles = {'Overview': ('Workspace Overview', 'Indian markets • Research at a g
           'MCX Options': ('MCX Options', 'Commodity option tickets • Automatic target and stop exits')}
 if page in titles:
     title, subtitle = titles[page]
-    html(f'<div class="page-heading"><div class="eyebrow">01 / DARK TERMINAL</div><h1>{title}</h1><p>{subtitle}</p></div>')
+    html(f'<div class="page-heading"><h1>{title}</h1><p>{subtitle}</p></div>')
 
-tickers = []
-for code, label in [('NIFTY','NIFTY 50'),('BANKNIFTY','BANKNIFTY'),('SENSEX','SENSEX')]:
-    market = data['markets'][code]
-    if market:
-        pct = market['change_pct']
-        color = 'positive' if pct is not None and pct>=0 else 'negative'
-        change = f'{pct:+.2f}%' if pct is not None else '—'
-        tickers.append(f'<span class="ticker" title="Historical lake close · {escape(market["asof"])}"><b>{label}</b> {market["price"]:,.2f} <em class="{color}">{change}</em></span>')
-    else: tickers.append(f'<span class="ticker"><b>{label}</b> · <em>No data</em></span>')
 if page not in ('Data Lake', 'Data Quality', 'CE-PE Basket'):
-    html('<div class="ticker-bar">'+''.join(tickers)+'<span class="ticker-pills"><i>DhanHQ</i><i>Parquet</i><i>IST</i><small>Historical close</small></span></div>')
+    index_tickers()
+
+if page in ('Backtests', 'Overview', 'Reports') or search.strip():
+    import pandas as pd
+    from quant_backtester import OUT
+    from quant_terminal import STRATEGY_LABELS, load_saved_strategies, saved_strategy_path
+
+    try:
+        if page != 'Backtests' or search.strip():
+            registry = history(str(OUT))
+            runs = sorted(registry['runs'], key=lambda r: r.get('last_opened', r['created_at']), reverse=True)
+        if page in ('Backtests', 'Overview'):
+            strategies_saved = load_saved_strategies(saved_strategy_path(OUT))
+        if page == 'Overview' or search.strip():
+            data = workspace_snapshot()
+    except (ValueError, OSError) as exc:
+        st.error(str(exc))
+        st.stop()
 
 notice = st.session_state.pop('notice', None)
 if notice and not st.session_state.get('run_backtest', False): st.success(notice)
@@ -537,17 +536,21 @@ if page == 'Backtests':
     if st.session_state.get('active_result'):
         render_result(result=st.session_state.active_result)
     with st.expander('Saved strategies'):
-        render_saved(registry['strategies'], search)
+        render_saved(strategies_saved, search)
 elif page == 'Overview':
     cols = st.columns(3)
-    for col, label, value in zip(cols, ['Stored candles', 'Saved runs', 'Saved strategies'], [f'{data["rows"]:,}', f'{len(runs):,}', str(len(registry['strategies']))]): col.metric(label, value)
+    for col, label, value in zip(cols, ['Stored candles', 'Saved runs', 'Saved strategies'], [f'{data["rows"]:,}', f'{len(runs):,}', str(len(strategies_saved))]): col.metric(label, value)
     a, b = st.columns([1.3, 1])
     with a: coverage_card(data); recent_card(runs, search)
     with b:
         quality_card(data)
         st.button('Configure a backtest →', type='primary', on_click=go_page, args=('Backtests',))
-elif page == 'Data Lake': render_data_lake(ROOT)
-elif page == 'Data Quality': render_data_quality(ROOT)
+elif page == 'Data Lake':
+    from quant_data_ui import render_data_lake
+    render_data_lake(ROOT)
+elif page == 'Data Quality':
+    from quant_data_ui import render_data_quality
+    render_data_quality(ROOT)
 elif page == 'Reports':
     with st.container(border=True, key='library'):
         card_title('Run library', f'{len(runs)} completed runs')
@@ -557,19 +560,26 @@ elif page == 'Reports':
             frame = pd.DataFrame([{'Run': r['display_id'], 'Label / note': r.get('note',''), 'Strategy': r['strategy_label'], 'Instrument': r['config']['instrument'],
                                    'Net P&L ₹': r['metrics']['net_pnl'], 'Max drawdown %': r['metrics'].get('max_drawdown_pct'), 'Status': r['status'], 'Engine': r['engine_version']} for r in visible])
             st.dataframe(frame, hide_index=True, width='stretch', height=240)
-            st.download_button('Export runs', frame.to_csv(index=False), 'backtest_runs.csv', 'text/csv')
+            st.download_button('Export runs', lambda: frame.to_csv(index=False), 'backtest_runs.csv', 'text/csv')
         else:
             selected = None
             st.info('No saved runs match this search.')
     if selected: render_result(selected, full=True)
 elif page == 'Live Paper Trading':
-    render_manual_option_ticket(ROOT)
+    from quant_backtester import OUT
+    from quant_deployment import render_strategy_deployment
+    from quant_paper_ui import render_live_paper_room, render_manual_option_ticket
+    from quant_terminal import saved_strategy_path
+
+    render_manual_option_ticket(ROOT, trading_root=TRADING_ROOT)
     with st.container(border=True, key='paper'):
-        paper_root = render_strategy_deployment(ROOT / 'paper_trades', saved_strategy_path(OUT))
+        paper_root = render_strategy_deployment(TRADING_ROOT, saved_strategy_path(OUT))
         render_live_paper_room(paper_root)
 elif page == 'CE-PE Basket':
-    render_ce_pe_basket_page(ROOT)
+    from quant_ce_pe_basket_ui import render_ce_pe_basket_page
+    render_ce_pe_basket_page(ROOT, trading_root=TRADING_ROOT)
 elif page == 'MCX Options':
-    render_mcx_options_page(ROOT)
+    from quant_mcx_options_ui import render_mcx_options_page
+    render_mcx_options_page(ROOT, trading_root=TRADING_ROOT)
 
 html('<div class="terminal-footer"><span>INDIAN MARKET RESEARCH LAKE</span><span>Historical simulation · Local workspace · IST</span></div>')

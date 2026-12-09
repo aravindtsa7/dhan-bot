@@ -8,7 +8,31 @@ from quant_data_quality import (STATUSES, inventory, report_state, filtered_grou
                                stream_sessions, preview_candles, preview_export, run_quality_check)
 from quant_data_workflows import range_panel, sync_panel, report_for_group, rolling_wing_backfill_panel
 from quant_coverage import finding_bucket
-from quant_option_chain_ui import render_option_chain
+from quant_workspace import lake_revision
+
+
+@st.cache_data(ttl=300, max_entries=8, show_spinner=False)
+def _lake_metadata(root, revision):
+    inv = inventory(root)
+    return inv, report_state(root, inv)
+
+
+def lake_metadata(root):
+    return _lake_metadata(str(root), lake_revision(root))
+
+
+@st.cache_data(ttl=300, max_entries=8, show_spinner=False)
+def _cached_health(root, revision, fingerprint, _inv, _state):
+    from quant_coverage import inventory_health
+    return inventory_health(root, _inv, _state)
+
+
+def display_inventory_health(root, inv, state, *, force=False):
+    if force:
+        from quant_coverage import inventory_health
+        _cached_health.clear()
+        return inventory_health(root, inv, state, force=True)
+    return _cached_health(str(root), lake_revision(root), inv['file_fingerprint'], inv, state)
 
 
 def size_label(value):
@@ -195,25 +219,28 @@ def ingestion_panel(inv):
         st.caption('Request records, not job history. Quarantined/rejected rows are excluded from stored candle totals. No download or retry is triggered here.')
 
 
-def render_data_explorer(lake):
+def render_data_explorer(lake, metadata=None):
     root = Path(lake if isinstance(lake, (str, Path)) else lake.root)
+    inv, state = lake_metadata(root) if metadata is None else metadata
     with st.expander('🔍 Inspect Date-Range & Candle Preview', expanded=False):
-        _render_lake_inspector(root)
-    with st.expander('📊 Option Chain & Strike Replay', expanded=False):
-        render_option_chain(lake)
+        _render_lake_inspector(root, inv, state)
+    chain = st.expander('📊 Option Chain & Strike Replay', expanded=False, key='lake_chain', on_change='rerun')
+    if chain.open:
+        with chain:
+            from quant_option_chain_ui import render_option_chain
+            render_option_chain(lake)
 
 
 def render_data_lake(root):
     from quant_data_lab import render_inventory
-    inv=inventory(root);state=report_state(root,inv)
+    inv, state = lake_metadata(root)
     rolling_wing_backfill_panel(root)
     render_inventory(root,inv,state)
-    render_data_explorer(root)
+    render_data_explorer(root, (inv, state))
 
 
-def _render_lake_inspector(root):
-    inv = inventory(root); state = report_state(root, inv)
-    report=range_panel(root,inv)
+def _render_lake_inspector(root, inv, state):
+    range_panel(root,inv)
     if not st.session_state.get('lab_backfill'):sync_panel(root)
     st.caption('Backtest Usability refers to the product’s complete engine bundle over the selected From / To range; it is separate from whole-history audit status and optional option wings.')
     if inv['findings']: st.warning('Some committed files or metadata need attention. Counts include readable committed files; storage includes existing committed Parquet files. See Data Quality.')
@@ -249,17 +276,16 @@ def _render_lake_inspector(root):
                     st.dataframe(frame,hide_index=True,width='stretch',height=260)
                     st.caption(f'{len(frame):,} of {total:,} stored rows for {day} · {stream["interval"]} · Asia/Kolkata. Export contains only these displayed rows.')
                     payload,name,mime = preview_export(frame,stream,day)
-                    st.download_button('Export preview CSV',payload,name,mime,disabled=frame.empty,key='preview_export')
+                    st.download_button('Export preview CSV',lambda: payload,name,mime,disabled=frame.empty,key='preview_export')
                 except Exception as exc: st.error(f'Preview unavailable ({type(exc).__name__}). Run a quality check; no historical files were changed.')
             else: st.info('No readable sessions for this stream. Inspect manifest records and quality findings.')
     ingestion_panel(inv)
 
 
 def render_data_quality(root):
-    inv = inventory(root); state = report_state(root,inv)
-    from quant_coverage import inventory_health
+    inv, state = lake_metadata(root)
     from quant_inventory_health import health_summary, percent_label
-    with st.spinner('Loading calculated session health…'):health=inventory_health(root,inv,state)
+    with st.spinner('Loading calculated session health…'):health=display_inventory_health(root,inv,state)
     summary=health_summary(health,inv)
     audited=state['report'] or {}
     integrity=[v['dimensions']['integrity'] for v in audited.get('streams',{}).values() if isinstance(v,dict) and isinstance(v.get('dimensions'),dict) and (v.get('rows',0)>0 or v['dimensions']['integrity']!='No data')]
@@ -286,12 +312,13 @@ def render_data_quality(root):
                     with st.spinner('Checking local committed files and session evidence…'):
                         run_quality_check(root, progress=lambda n,total,name: progress.caption(f'Checking stream {n} of {total}: {name}'))
                     progress.empty()
-                    st.cache_data.clear()
+                    _lake_metadata.clear()
+                    _cached_health.clear()
                     st.rerun()
                 except (OSError,RuntimeError,ValueError) as exc: st.error(f'Quality check could not complete: {exc}')
         with b: st.caption('Local read-only checks on historical partitions. Only audit artifacts are written. No broker calls, downloads, gap filling or repairs.')
         report_path=Path(root)/'quality_report.json'
-        if report_path.exists(): st.download_button('Export audit report JSON',report_path.read_bytes(),'quality_report.json','application/json',key='audit_export')
+        if report_path.exists(): st.download_button('Export audit report JSON',report_path.read_bytes,'quality_report.json','application/json',key='audit_export')
     with st.container(border=True,key='quality_results'):
         title('Dataset checks','INTEGRITY ≠ COVERAGE ≠ CONTRACT IDENTITY')
         search=st.text_input('Search quality results',key='quality_search',placeholder='Instrument, segment or stream…')
@@ -384,4 +411,4 @@ def render_finding_list(findings,inv,key):
         item=findings[chosen];row=table.iloc[chosen]
         st.caption(f"Stream / contract: {row['Stream / contract']} | Affected date / range: {row['Affected date / range']} | Count: {row['Count']} | Unit: {row['Unit']}")
         st.write(item['problem']);st.info('Next action: '+item.get('action','Review source evidence.'))
-    st.download_button('Export filtered findings CSV',table.to_csv(index=False),'quality_findings.csv','text/csv',key=key+'_export')
+    st.download_button('Export filtered findings CSV',lambda: table.to_csv(index=False),'quality_findings.csv','text/csv',key=key+'_export')

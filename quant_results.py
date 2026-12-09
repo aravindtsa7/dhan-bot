@@ -1,5 +1,6 @@
 """Inspectable chart coordinates and ledger presentation, independent of Streamlit."""
 from html import escape
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -73,7 +74,10 @@ def trade_chart(trade, underlying, paths, config):
             f=underlying[underlying.date.between(str(pd.Timestamp(trade['entry_time']).date()),str(pd.Timestamp(trade['exit_time']).date()))]
         else:
             f = underlying[underlying.date.eq(trade['date'])] if 'date' in underlying else underlying
-        fig.add_trace(go.Candlestick(x=f.timestamp,open=f.open,high=f.high,low=f.low,close=f.close,name='Underlying'),row=1,col=1)
+        candles = f.loc[np.isfinite(f[['open', 'high', 'low', 'close']]).all(axis=1)]
+        if not candles.empty:
+            fig.add_trace(go.Candlestick(x=candles.timestamp, open=candles.open, high=candles.high,
+                                         low=candles.low, close=candles.close, name='Underlying'), row=1, col=1)
         for key,label,color in [('vwap','VWAP / TWAP proxy','#fbbf24'),('ema9','EMA 9','#22d3ee'),('ema21','EMA 21','#a78bfa'),('supertrend','Supertrend','#34d399')]:
             if key in f: fig.add_trace(go.Scatter(x=f.timestamp,y=f[key],name=label,line=dict(color=color,width=1)),row=1,col=1)
         opening = 1020 if config['instrument'] in ('NATURALGAS','CRUDEOIL','GOLDM') else 555
@@ -87,7 +91,10 @@ def trade_chart(trade, underlying, paths, config):
                 fig.add_trace(go.Scatter(x=visible.timestamp,y=[value]*len(visible),name=label,line=dict(color='#94a3b8',dash='dot')),row=1,col=1)
     trace = paths[paths.trade_id.eq(trade['trade_id'])] if not paths.empty else paths
     if not trace.empty:
-        fig.add_trace(go.Candlestick(x=trace.timestamp,open=trace.open,high=trace.high,low=trace.low,close=trace.close,name='Execution candles'),row=2,col=1)
+        candles = trace.loc[np.isfinite(trace[['open', 'high', 'low', 'close']]).all(axis=1)]
+        if not candles.empty:
+            fig.add_trace(go.Candlestick(x=candles.timestamp, open=candles.open, high=candles.high,
+                                         low=candles.low, close=candles.close, name='Execution candles'), row=2, col=1)
         fig.add_trace(go.Scatter(x=trace.timestamp,y=trace.stop,name='Active stop',line=dict(color='#fb7185',shape='hv')),row=2,col=1)
         if 'price_source' in trace:
             modeled = trace[~trace.price_source.isin(['observed','observed_price_volume_corrected'])]

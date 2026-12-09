@@ -1,7 +1,5 @@
 """Self-contained buffered requests, conservative repairs and Data Lab controls."""
 from datetime import date
-import hashlib
-import json
 from pathlib import Path
 import unittest
 from unittest.mock import Mock,patch
@@ -17,7 +15,7 @@ from quant_repairs import recover_negative,fill_isolated
 from quant_backtester import ResearchData,ENGINE_VERSION,Config,LEGACY_STRATEGIES as STRATEGIES,run_backtest,simulate_trade
 from quant_option_model import MissingObservedPrice
 from dataclasses import replace
-from quant_data_quality import inventory,report_state,run_quality_check
+from quant_data_quality import inventory,report_state
 from quant_data_lab import inventory_rows,ROWS
 from quant_run_data import select_contracts
 from quant_coverage import freshness
@@ -79,7 +77,9 @@ class RepairTests(unittest.TestCase):
             return helper.download(job,stage)
         result=run_sync(self.root,'NIFTY','2026-10-23','2026-10-23',now='2026-10-24 12:00+05:30',downloader=download,check_credentials=False)
         self.assertIn('NIFTY',seen);self.assertTrue(any('_PE_' in n for n in seen))
-        self.assertEqual(result['committed'],4);self.assertEqual(len(result['failures']),3)
+        from quant_lake import ROLLING_OPTION_OFFSETS
+        self.assertEqual(result['committed'], 1 + len(ROLLING_OPTION_OFFSETS))
+        self.assertEqual(len(result['failures']), len(ROLLING_OPTION_OFFSETS))
 
     def test_ingestion_negative_volume_is_restored_and_raw_rejection_retained(self):
         raw=sample(['2025-09-02 09:15','2025-09-02 09:16']);raw['volume'][1]=-5

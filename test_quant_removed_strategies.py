@@ -73,7 +73,8 @@ class RemovedStrategyTests(unittest.TestCase):
             records=[record(STRATEGIES[0]),*[record(k,i+1) for i,k in enumerate(sorted(REMOVED_STRATEGIES))]]
             path.write_text(json.dumps(records))
             before=path.read_bytes()
-            self.assertEqual(load_saved_strategies(path),records)
+            expected = [dict(row, base_name=row['name'], version=1, version_label='V1') for row in records]
+            self.assertEqual(load_saved_strategies(path), expected)
             self.assertEqual(path.read_bytes(),before)
             for r in records[1:]:
                 self.assertIn('Strategy removed',strategy_label(r['config']))

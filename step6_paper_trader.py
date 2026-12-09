@@ -11,46 +11,23 @@ from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import signal
+import socket
 import sys
 import time
 from urllib.parse import urlencode
 
-from dotenv import load_dotenv, set_key
-import pyotp
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
 from paper_feed import (Asset, Tick, IST, SEGMENTS, FeedError, decode_packets, instruments, warmup,
                         master_path, option_asset, option_volume_confirmed)
 from paper_engine import PaperAccount, AccountLock, MinuteBook, atomic, stamp
-from quant_backtester import Config, HIGH_STRATEGIES, RESEARCH_STRATEGIES, STRATEGIES, BOOK_STRATEGIES, POINT_VALUE, config_from_saved, StrategyRemovedError
-from step1_health_check import new_access_token
+from quant_backtester import Config, HIGH_STRATEGIES, STRATEGIES, BOOK_STRATEGIES, POINT_VALUE, config_from_saved, StrategyRemovedError
+from quant_dhan_auth import credentials, refresh_access_token
+from quant_dhan_http import ipv4_only
 
 BASE=Path(__file__).resolve().parent
 ENV_FILE=BASE/'.env'
-
-
-def refresh_access_token(client_id,current_token='',env_file=None,emit=None):
-    """Reload .env or mint a fresh Dhan access token via TOTP when credentials exist."""
-    target_env=Path(ENV_FILE if env_file is None else env_file)
-    load_dotenv(target_env,override=True)
-    disk_token=(os.environ.get('DHAN_ACCESS_TOKEN') or '').strip()
-    if disk_token and disk_token!=current_token:
-        return disk_token
-    pin=(os.environ.get('DHAN_PIN') or '').strip()
-    secret=(os.environ.get('DHAN_TOTP_SECRET') or '').strip()
-    if not (client_id and pin and secret):
-        return None
-    try:
-        token=new_access_token(client_id,pin,pyotp.TOTP(secret))
-    except Exception:
-        if emit: emit('AUTH TOTP token auto-refresh failed; check DHAN_PIN and DHAN_TOTP_SECRET')
-        return None
-    os.environ['DHAN_ACCESS_TOKEN']=token
-    try: set_key(str(target_env),'DHAN_ACCESS_TOKEN',token)
-    except OSError: pass
-    if emit: emit('AUTH access token refreshed via TOTP and saved to .env')
-    return token
 
 
 def book_activity_confirmed(rows,c,event,now):
@@ -162,8 +139,7 @@ def demo(args,c,emit):
 
 
 async def live(args,c,emit,transport):
-    load_dotenv(ENV_FILE,override=True)
-    client_id=os.environ.get('DHAN_CLIENT_ID','').strip(); token=os.environ.get('DHAN_ACCESS_TOKEN','').strip()
+    client_id, token = credentials(ENV_FILE)
     if client_id and not token:
         token=await asyncio.to_thread(refresh_access_token,client_id,'',ENV_FILE,emit) or ''
     if not client_id or not token: raise ValueError('Missing DHAN_CLIENT_ID / DHAN_ACCESS_TOKEN in .env')
@@ -234,7 +210,8 @@ async def live(args,c,emit,transport):
             if ws is None and mono>=retry_at and market_open:
                 try:
                     uri='wss://api-feed.dhan.co?'+urlencode(dict(version=2,token=token,clientId=client_id,authType=2))
-                    ws=await connect(uri,open_timeout=10,close_timeout=2,ping_interval=10,ping_timeout=20,max_queue=32,logger=transport)
+                    ws=await connect(uri,open_timeout=10,close_timeout=2,ping_interval=10,ping_timeout=20,max_queue=32,logger=transport,proxy=None,
+                                     family=socket.AF_INET if ipv4_only() else socket.AF_UNSPEC)
                     for code in (15,21):
                         group=[a for a in assets if (15 if a.segment==0 else 21)==code]
                         await ws.send(json.dumps(dict(RequestCode=code,InstrumentCount=len(group),InstrumentList=[dict(ExchangeSegment=SEGMENTS[a.segment],SecurityId=str(a.security_id)) for a in group])))

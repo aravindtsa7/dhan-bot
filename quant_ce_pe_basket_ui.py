@@ -11,7 +11,7 @@ import streamlit as st
 import quant_ce_pe_basket as basket
 import quant_manual_options as manual
 from quant_lake import rolling_moneyness
-from quant_paper_ui import _manual_quotes, rupees
+from quant_live_ui import option_quotes, rupees, ticket_intent, watcher
 from quant_publication import PublicationBusyError
 from quant_run_data import lake_cache_signature
 
@@ -90,7 +90,12 @@ def _legs(lake_root, underlying, expiry, strikes, last_spot):
     return legs
 
 
-def _render_builder(lake_root, root, *, has_live, index_quotes, refresh_quotes):
+@st.fragment(run_every='3s')
+def _render_builder(lake_root, root, *, has_live):
+    refresh_quotes = st.session_state.pop('basket_refresh_quotes', False)
+    keys = [('IDX_I', str(sid)) for _, sid in manual.UNDERLYINGS.values()]
+    index_quotes = option_quotes(keys, refresh=refresh_quotes)
+
     header, refresh = st.columns([1.5, 1], vertical_alignment='center')
     header.html('<h2 class="basket-panel-title">2-Leg Basket Builder</h2>')
     with refresh.container(horizontal=True, horizontal_alignment='right'):
@@ -118,7 +123,7 @@ def _render_builder(lake_root, root, *, has_live, index_quotes, refresh_quotes):
     legs = _legs(lake_root, underlying, expiry, strikes, index_quotes.get(spot_key))
     keys = [(leg['contract']['exchange_segment'], leg['contract']['security_id'])
             for leg in legs.values() if leg['contract']]
-    quotes = _manual_quotes(keys, refresh=refresh_quotes)
+    quotes = option_quotes(keys, refresh=refresh_quotes)
     for leg in legs.values():
         contract = leg['contract']
         ltp = quotes.get((contract['exchange_segment'], contract['security_id'])) if contract else None
@@ -163,8 +168,9 @@ def _render_builder(lake_root, root, *, has_live, index_quotes, refresh_quotes):
                 target_profit_inr=target, max_loss_inr=loss, trailing_lock_trigger_inr=trigger,
                 trailing_lock_floor_inr=floor, include_charges_buffer=buffer, mode=mode,
                 eod_exit_time=eod.strftime('%H:%M'),
-                live_confirmed=confirmed, root=root, lake_root=lake_root)
-            basket.start_basket_monitor(root)
+                live_confirmed=confirmed, root=root, lake_root=lake_root, intent_id=ticket_intent('basket_entry_intent'))
+            st.session_state.pop('basket_entry_intent', None)
+            watcher(str(root))
         except (ValueError, OSError) as exc:
             st.warning(str(exc))
         else:
@@ -312,6 +318,8 @@ def _render_basket(item, root, confirmed):
             st.warning(feedback[1])
         if item.get('error'):
             st.warning(item['error'])
+        if details := basket.broker_failure_text(item):
+            st.warning(details)
         if item.get('exit_reason'):
             st.caption(f"Square-off reason · {_label(item['exit_reason'])}")
 
@@ -357,6 +365,8 @@ def _stop_monitor_ticks():
 
 @st.fragment(run_every='2s', key=MONITOR_FRAGMENT)
 def _render_monitor(root, confirmed, auto_refresh=True):
+    if confirmed is None:
+        confirmed = st.session_state.get(CONFIRM_KEY, False)
     items, issue = _monitor_snapshot(root)
     refreshing = auto_refresh or bool(_active(items)) or issue is not None
     if not refreshing:
@@ -381,21 +391,21 @@ def _render_history(items):
             legs = ''.join(f'<td><small>{leg["strike"]:,.0f}</small> {_price(leg["entry_price"])} → '
                            f'{_price(leg["exit_price"])}</td>' for leg in (item['legs'][side] for side in basket.SIDES))
             closed = datetime.fromisoformat(item['closed_at']).strftime('%d %b %Y %H:%M:%S')
+            errors = basket.broker_failure_text(item)
             rows.append(f'<tr><td>{closed}</td><th scope="row">{escape(item["underlying"])}</th>'
                         f'<td>{_mode_pill(item["mode"])}</td><td>{_status_pill(item["status"])}</td>{legs}'
                         f'<td>{_pill(_label(exit_reason), reason_tone)}</td>'
-                        f'<td class="{_pnl_tone(net)}">{_price(net)}</td></tr>')
+                        f'<td class="{_pnl_tone(net)}">{_price(net)}</td><td>{escape(errors) or "—"}</td></tr>')
         if rows:
             st.html('<div class="basket-table-wrap"><table class="basket-table basket-history-table" aria-label="Closed Baskets History">'
                     '<thead><tr><th>Closed (IST)</th><th>Underlying</th><th>Mode</th><th>Status</th><th>PE Entry → Exit</th>'
-                    '<th>CE Entry → Exit</th><th>Exit Reason</th><th>Net P&amp;L</th></tr></thead>'
+                    '<th>CE Entry → Exit</th><th>Exit Reason</th><th>Net P&amp;L</th><th>Dhan errors</th></tr></thead>'
                     f'<tbody>{"".join(rows)}</tbody></table></div>')
         else:
             st.html('<div class="basket-history-empty">No completed baskets yet.</div>')
 
 
-def _render_live(lake_root, index_quotes, refresh_quotes):
-    root = Path(lake_root) / 'paper_trades'
+def _render_live(lake_root, root):
     if st.session_state.pop('basket_reset_confirmation', False):
         _reset_confirmation()
     if notice := st.session_state.pop('basket_notice', None):
@@ -404,11 +414,9 @@ def _render_live(lake_root, index_quotes, refresh_quotes):
     active = _active(items)
     with st.container(key='basket_terminal'):
         builder, monitor = st.columns([.44, .56], gap='medium')
-    confirmed = False
     with builder.container(key='basket_builder'):
         try:
-            confirmed = _render_builder(lake_root, root, has_live=any(item['mode'] == 'LIVE' for item in active),
-                                        index_quotes=index_quotes, refresh_quotes=refresh_quotes)
+            _render_builder(lake_root, root, has_live=any(item['mode'] == 'LIVE' for item in active))
         except (ValueError, OSError) as exc:
             st.warning(f'Basket builder unavailable · {exc}')
     with monitor.container(key='basket_monitor'):
@@ -418,9 +426,9 @@ def _render_live(lake_root, index_quotes, refresh_quotes):
             auto_refresh = st.toggle('Auto-refresh', value=True, key='basket_auto_refresh',
                                      help='Active baskets refresh every 2 seconds. This also refreshes the monitor while idle.')
         if auto_refresh or active:
-            _render_monitor(root, confirmed, auto_refresh)
+            _render_monitor(root, None, auto_refresh)
         else:
-            _render_monitor_contents(root, confirmed, items, issue, refreshing=False)
+            _render_monitor_contents(root, st.session_state.get(CONFIRM_KEY, False), items, issue, refreshing=False)
     _render_history(items)
 
 
@@ -528,27 +536,25 @@ def _render_backtest(lake_root):
             _backtest_results(*st.session_state['basket_bt_result'])
 
 
-def render_ce_pe_basket_page(lake_root=manual.LAKE):
+@st.fragment(run_every='3s')
+def _basket_tickers(live_selected):
+    keys = [('IDX_I', str(sid)) for _, sid in manual.UNDERLYINGS.values()]
+    _render_header(option_quotes(keys) if live_selected else {})
+
+
+def render_ce_pe_basket_page(lake_root=manual.LAKE, *, trading_root=None):
+    root = Path(trading_root) if trading_root is not None else Path(lake_root) / 'paper_trades'
     # Keep the monitor preference and expander state when their tab is hidden.
     live_selected = st.session_state.get('basket_tabs', LIVE_TAB) == LIVE_TAB
     hidden_widget = 'basket_bt_skipped' if live_selected else 'basket_auto_refresh'
     if hidden_widget in st.session_state:
         st.session_state[hidden_widget] = st.session_state[hidden_widget]
     with st.container(key='basket_workspace'):
-        refresh_quotes = st.session_state.pop('basket_refresh_quotes', False)
-        index_quotes = st.session_state.get('basket_index_quotes', {})
-        if live_selected:
-            keys = [('IDX_I', str(sid)) for _, sid in manual.UNDERLYINGS.values()]
-            try:
-                index_quotes = _manual_quotes(keys, refresh=refresh_quotes)
-            except (OSError, ValueError):
-                pass
-            st.session_state['basket_index_quotes'] = index_quotes
-        _render_header(index_quotes)
+        _basket_tickers(live_selected)
         live, history = st.tabs((LIVE_TAB, 'Basket Backtest'), key='basket_tabs', on_change='rerun')
         if live.open:
             with live:
-                _render_live(lake_root, index_quotes, refresh_quotes)
+                _render_live(lake_root, root)
         if history.open:
             with history:
                 _render_backtest(lake_root)

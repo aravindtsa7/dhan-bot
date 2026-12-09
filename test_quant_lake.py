@@ -85,10 +85,10 @@ class RollingOptionIngestionTests(unittest.TestCase):
 
         api = object.__new__(API)
         api.rate_lock, api.last, api.calls = Lock(), 0, 0
-        api.session = Mock(headers={})
+        api.headers = {}
         clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
         with patch('step2_build_data_lake.time', clock), patch('step2_build_data_lake.random.random', return_value=0), \
-                patch('step2_build_data_lake.requests.post', side_effect=request), contextlib.redirect_stdout(io.StringIO()):
+                patch('step2_build_data_lake.dhan_request', side_effect=request), contextlib.redirect_stdout(io.StringIO()):
             for _ in range(2):
                 self.assertEqual(api.post('/charts/rollingoption', {'strike': 'ATM-3'}), {'ce': {'timestamp': []}})
         self.assertEqual(times[:2], [100.0, 102.0])

@@ -10,7 +10,7 @@ from streamlit.testing.v1 import AppTest
 import test_quant_run_data as fixtures
 import test_quant_data_workflows as workflows
 import test_quant_repairs as repairs
-from quant_data_quality import inventory,report_state,run_quality_check
+from quant_data_quality import inventory,report_state
 from quant_inventory_health import inventory_health,clean_label,health_summary,valid_metric
 from quant_data_sync import run_sync,build_plan,repair_dataset_gaps
 from quant_backtester import ResearchData
@@ -201,11 +201,11 @@ class InventoryHealthTests(unittest.TestCase):
         from step1_health_check import CheckError
         for status in (200,400):
             api=object.__new__(API);api.rate_lock=threading.Lock();api.last=0;api.calls=0
-            api.session=Mock(headers={'access-token':'private-fixture-token','client-id':'private-fixture-client'})
+            api.headers={'access-token':'private-fixture-token','client-id':'private-fixture-client'}
             response=Mock(status_code=status,ok=status==200)
             response.json.return_value=dict(status='failed',errorCode='DH-905',errorMessage='Recent expiry not available; private-fixture-token private-fixture-client https://example.test/?token=hidden')
             # Simulate a refreshed token held only in headers, not os.environ.
-            with patch('step2_build_data_lake.requests.post',return_value=response):
+            with patch('step2_build_data_lake.dhan_request',return_value=response):
                 with self.assertRaises(CheckError) as caught:api.post('/charts/rollingoption',{})
             self.assertEqual(caught.exception.code,'DH-905')
             self.assertIn('Recent expiry not available',caught.exception.provider_message)

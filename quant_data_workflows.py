@@ -7,6 +7,7 @@ from quant_coverage import PRODUCTS,targets,date_bounds,coverage_report,freshnes
 from quant_data_sync import CHOICES,ROLLING_BACKFILL_DAYS,ROLLING_INDEXES,build_plan,run_sync
 from quant_data_quality import file_stamp
 from quant_lake import ROLLING_OPTION_OFFSETS
+from quant_workspace import lake_revision
 
 
 def evidence_token(root,inv):
@@ -79,7 +80,7 @@ def range_panel(root,inv):
                     table=pd.DataFrame([{'Date':r['date'],'Stream / contract':r['stream'],'Missing/Conflicting Minutes':', '.join(r['timestamps']) or 'Not localized',
                                          'Measured count':str(r['count']) if r['count'] is not None else 'Not measured','Reason':r['problem'],'Status':r['status']} for r in report['findings']])
                     st.dataframe(table,hide_index=True,width='stretch')
-                    st.download_button('Export range eligibility CSV',table.to_csv(index=False),'range_eligibility.csv','text/csv')
+                    st.download_button('Export range eligibility CSV',lambda: table.to_csv(index=False),'range_eligibility.csv','text/csv')
                 else:st.info('No excluded sessions recorded in this checked range. Entirely absent sessions still require calendar evidence.')
         else:st.caption('Choose dates and check coverage. Daily source rows and individual option streams do not by themselves establish full backtest readiness.')
         return report
@@ -91,6 +92,11 @@ def report_for_group(group,report):
     batch=st.session_state.get('range_batch',{})
     if group['underlying'] in batch:return usability(batch[group['underlying']])
     return 'Check selected range'
+
+
+@st.cache_data(ttl=300, max_entries=24, show_spinner=False)
+def _sync_plan(root, selection, revision, *, latest=False, start=None, end=None, skip=True):
+    return build_plan(root, selection, start, end, latest=latest, skip=skip)
 
 
 def _run(root,selection,*,latest=False,start=None,end=None,skip=True,rolling_wings_only=False):
@@ -132,12 +138,13 @@ def rolling_wing_backfill_panel(root):
 
 
 def sync_panel(root,*,historical_only=False):
+    revision = lake_revision(root)
     with st.container() if historical_only else st.expander('🔄 Sync Latest Data / ➕ Add Historical Data',expanded=False):
         st.caption('Only these download buttons contact DhanHQ. Uses local .env credentials and the existing one-time token-refresh fallback. No orders or traders are started.')
         selection=st.selectbox('Target dataset group',CHOICES,key='sync_selection')
         if not historical_only:
             try:
-                plan=build_plan(root,selection,latest=True)
+                plan=_sync_plan(root,selection,revision,latest=True)
                 st.write(f"Latest sync: {plan['start'] or 'No cached-tail request'} → {str(pd.Timestamp(plan['end_exclusive']).date()-pd.Timedelta(days=1)) if plan['end_exclusive'] else 'Check contract metadata and freshness below'}")
                 st.caption(f"{len(plan['jobs'])} planned cached-stream requests. Each stream resumes from its own last stored date. Current MCX contract metadata is refreshed only after clicking.")
                 st.caption('Latest sync appends missing tails and checks up to 30 recent calendar days for ATM±2 and ATM±3 coverage. Use the historical controls to refresh other cached ranges.')
@@ -155,7 +162,7 @@ def sync_panel(root,*,historical_only=False):
         skip=st.checkbox('Skip already cached chunks (Fast incremental)',True,key='sync_skip')
         if not skip:st.warning('Force re-fetch selected range. Overlapping partitions are refreshed using their full original bounds so neighboring stored dates are preserved. Failed/empty replacements retain the old data.')
         try:
-            historical=build_plan(root,selection,start,end,skip=skip)
+            historical=_sync_plan(root,selection,revision,start=start,end=end,skip=skip)
             with st.expander(f"Review historical requests ({len(historical['jobs'])})"):
                 st.dataframe(pd.DataFrame([{'Stream / contract':j['meta']['instrument'],'Dataset':j['dataset'],'From':j['start'],'To (exclusive)':j['end']} for j in historical['jobs']]),hide_index=True,width='stretch')
             if st.button('Download Historical Range',key='sync_historical'):_run(root,selection,start=start,end=end,skip=skip)

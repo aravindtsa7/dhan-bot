@@ -5,7 +5,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch, Mock
 import csv
-import json
 import struct
 import unittest
 
@@ -83,14 +82,13 @@ class FeedTests(unittest.TestCase):
         t=decode_packets(packet(at=at),at)[0]
         self.assertEqual(datetime.fromtimestamp(t.exchange_time,IST).strftime('%F %R'),'2026-10-23 23:14')
 
-    @patch('paper_feed.requests.post')
+    @patch('paper_feed.dhan_request')
     def test_warmup_only_completed_rest_minutes_and_readonly_route(self,post):
         body=dict(timestamp=[NOW-60,NOW,NOW+60],open=[100]*3,high=[101]*3,low=[99]*3,close=[100]*3,volume=[10]*3)
         post.return_value=Mock(status_code=200,json=lambda:body)
         rows=warmup('test-client','test-token',ASSET,NOW+3)
         self.assertEqual(len(rows),1); self.assertEqual(rows[0]['timestamp'],NOW-60)
-        self.assertEqual(post.call_args.args[0],'https://api.dhan.co/v2/charts/intraday')
-        self.assertFalse(post.call_args.kwargs['allow_redirects'])
+        self.assertEqual(post.call_args.args, ('POST', 'https://api.dhan.co/v2/charts/intraday'))
         self.assertEqual(post.call_args.kwargs['json']['securityId'],str(ASSET.security_id))
         post.return_value=Mock(status_code=401)
         with self.assertRaisesRegex(FeedError,'WARMUP_HTTP_401'): warmup('a','b',ASSET,NOW)
@@ -385,9 +383,9 @@ class LivePaperGapTests(unittest.TestCase):
         import os
         from step6_paper_trader import refresh_access_token
         env_path = self.root / '.env'
-        env_path.write_text('DHAN_ACCESS_TOKEN=expired_tok\nDHAN_PIN=123456\nDHAN_TOTP_SECRET=JBSWY3DPEHPK3PXP\n', encoding='utf-8')
+        env_path.write_text('DHAN_CLIENT_ID=110011\nDHAN_ACCESS_TOKEN=expired_tok\nDHAN_PIN=123456\nDHAN_TOTP_SECRET=JBSWY3DPEHPK3PXP\n', encoding='utf-8')
         events = []
-        with patch.dict(os.environ, {}, clear=False), patch('step6_paper_trader.new_access_token', return_value='fresh_jwt_token_123') as minted:
+        with patch.dict(os.environ, {}, clear=False), patch('step1_health_check.new_access_token', return_value='fresh_jwt_token_123') as minted:
             token = refresh_access_token('110011', current_token='expired_tok', env_file=env_path, emit=events.append)
         self.assertEqual(token, 'fresh_jwt_token_123')
         self.assertEqual(minted.call_args.args[:2], ('110011', '123456'))
