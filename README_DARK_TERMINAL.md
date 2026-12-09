@@ -1,48 +1,65 @@
 # Indian Market Research Lake — Dark Terminal
 
+Run the worker and terminal in separate PowerShell windows.
+
 ```powershell
+.venv\Scripts\python.exe -m quant_worker
 .venv\Scripts\python.exe -m quant_service --server.port 8501
 ```
+
+For single-process Windows development, set `$env:DHAN_BOT_EMBEDDED_WATCHER = '1'`
+before starting `quant_service`. Stop the standalone worker before using this
+mode. Both modes take the same execution lock.
 
 Open <http://127.0.0.1:8501>. The eight pages are Overview, Data Lake,
 Data Quality, Backtests (default), Reports, Live Paper Trading, CE-PE Basket, and MCX Options. Strategy
 selection and tuning live directly on Backtests. The ticker shows Dhan index
-quotes when available. The sidebar shows the observed public IPv4, the result of
-a read-only funds check, and the last square-off watcher heartbeat.
+quotes when available. The sidebar reads the worker's heartbeat, last successful
+reconciliation, and broker readiness from its durable health snapshot.
 
 ## EC2 Ubuntu service
 
-Use a dedicated service user with write access to the checkout's `data_lake`
-and access to a private `.env` file at the checkout root. Serve Streamlit over
-loopback. The service entry point starts the watcher even before the first browser
-session.
+Install the checkout at `/opt/dhan-bot`. Create a non-root `dhan` user and group
+with no interactive login. As that user, create `.venv` with Python 3.12 and
+install `requirements.txt`. Give `dhan` write access to the checkout's
+`data_lake` and `data` directories. Keep the root `.env` owned by `dhan` with mode
+`0600`. Token refresh also needs write access to the checkout directory so it can
+replace `.env` atomically.
 
-```ini
-[Unit]
-Description=Dhan trading terminal and square-off watcher
-Wants=network-online.target
-After=network-online.target
-
-[Service]
-User=dhan
-WorkingDirectory=/opt/dhan-bot
-Environment=DHAN_IPV4_ONLY=1
-ExecStart=/opt/dhan-bot/.venv/bin/python -m quant_service --server.port=8501
-Restart=on-failure
-RestartSec=3
-UMask=0077
-
-[Install]
-WantedBy=multi-user.target
+```bash
+sudo install -m 0644 deploy/systemd/dhan-bot-worker.service deploy/systemd/dhan-bot-ui.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now dhan-bot-worker.service dhan-bot-ui.service
+sudo systemctl status dhan-bot-worker.service dhan-bot-ui.service
+sudo -u dhan /opt/dhan-bot/.venv/bin/python /opt/dhan-bot/scripts/check_worker_health.py --root /var/lib/dhan-bot
 ```
 
-Create the virtual environment with Python 3.12 and install `requirements.txt`.
-Use a persistent local filesystem for `data_lake/paper_trades`, or set
-`QUANT_TRADING_ROOT` to a persistent absolute path. Run one service against that
-ledger. Keep the host clock synchronized for TOTP and IST cutoffs. Match the
-sidebar's outbound IPv4 to the EC2 Elastic IP or NAT egress IP you registered at
-Dhan, then verify account access and order reconciliation with Dhan's sandbox
-before enabling real-money use. [Dhan static IP support](https://dhan.co/support/platforms/dhanhq-api/)
+Both units use `/var/lib/dhan-bot` for the trading ledger and
+`worker_health.json`. Keep that directory on persistent storage. Before moving
+an existing ledger, stop its current executor and transfer the authoritative
+state, including its publication journals. The worker operates whether or not
+the UI is open. It notifies systemd after publishing health for each completed
+cycle, so a stalled loop eventually triggers the watchdog.
+
+The OS lock protects one ledger across processes using the same lock file. For
+cross-host coordination, both hosts must use the same persistent ledger and
+lock on a filesystem with verified cross-client locking. If the lock needs a
+separate shared path, configure the same `DHAN_BOT_WORKER_LOCK` file on both
+hosts. Separate disk copies cannot coordinate with an OS lock. Stop the laptop
+executor before activating the EC2 worker for the same broker account.
+
+Allow inbound SSH on TCP 22 only from the owner's public IP in the EC2 Security
+Group. Keep TCP **8501 closed to all inbound sources**. The UI binds to loopback,
+and the owner connects from their own machine over the SSH tunnel.
+
+```bash
+ssh -i key.pem -N -L 8501:127.0.0.1:8501 ubuntu@<ELASTIC_IP>
+```
+
+Open <http://127.0.0.1:8501> while SSH is connected. Keep the host clock
+synchronized for TOTP and IST cutoffs. Match the outbound IPv4 to the Elastic IP
+or NAT egress IP registered with Dhan, then verify reconciliation with Dhan's
+sandbox before enabling real-money use. [Dhan static IP support](https://dhan.co/support/platforms/dhanhq-api/)
 
 An ambiguous submission remains pending under its saved correlation ID. An
 operator can compare that ID with the Dhan order book before taking further

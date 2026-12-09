@@ -1,0 +1,29 @@
+[Unit]
+Description=Dhan bot risk and execution worker
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=dhan
+Group=dhan
+WorkingDirectory=/opt/dhan-bot
+StateDirectory=dhan-bot
+StateDirectoryMode=0700
+Environment=QUANT_TRADING_ROOT=/var/lib/dhan-bot
+Environment=DHAN_IPV4_ONLY=1
+ExecStart=/opt/dhan-bot/.venv/bin/python /opt/dhan-bot/quant_worker.py
+Restart=always
+RestartSec=5
+WatchdogSec=90
+TimeoutStartSec=60
+TimeoutStopSec=60
+MemoryHigh=512M
+MemoryMax=768M
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

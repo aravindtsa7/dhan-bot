@@ -420,13 +420,8 @@ def _manual_positions(root, positions, quotes, confirmed):
         return
     pending = any(p['status'] in ('ENTRY PENDING', 'EXIT PENDING') for p in positions)
     if pending:
-        if st.button('Refresh LIVE order status', key='manual_sync'):
-            try:
-                manual.refresh_manual_orders(root)
-            except (OSError, ValueError) as exc:
-                st.warning(str(exc))
-            else:
-                st.rerun()
+        st.button('Refresh worker snapshot', key='manual_sync',
+                  help='Read order status from the risk worker’s latest reconciliation.')
     widths = [2.7, .6, .6, .6, .95, .95, 1.15, .8, 1.4, .75]
     headers = ('Symbol', 'Side', 'Lots', 'Qty', 'Entry Price', 'Live LTP', 'Unrealized P&L (₹)',
                'Mode', 'Auto-Watch Status', '')

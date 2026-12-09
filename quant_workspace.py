@@ -16,7 +16,8 @@ def trading_root(root=ROOT):
 
 
 def watcher_enabled(root):
-    return os.getenv('QUANT_UI_OFFLINE') != '1' or Path(root).resolve() != (ROOT / 'paper_trades').resolve()
+    return os.getenv('DHAN_BOT_EMBEDDED_WATCHER') == '1' and (
+        os.getenv('QUANT_UI_OFFLINE') != '1' or Path(root).resolve() != (ROOT / 'paper_trades').resolve())
 
 
 def lake_revision(root):

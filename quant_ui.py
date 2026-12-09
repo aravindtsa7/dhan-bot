@@ -6,7 +6,7 @@ from pathlib import Path
 import streamlit as st
 
 from quant_lake import ROOT
-from quant_workspace import IST, PAGES, lake_revision, trading_root
+from quant_workspace import IST, PAGES, lake_revision, trading_root, watcher_enabled
 
 st.set_page_config(page_title='Indian Market Research Lake', page_icon='📊', layout='wide', initial_sidebar_state='auto')
 
@@ -462,7 +462,8 @@ from quant_live_ui import index_tickers, readiness, watcher
 
 st.html('<style>' + terminal_css() + '</style>')
 TRADING_ROOT = trading_root(ROOT)
-watcher(str(TRADING_ROOT))
+if watcher_enabled(TRADING_ROOT):
+    watcher(str(TRADING_ROOT))
 st.session_state.setdefault('page', 'Backtests')
 if st.session_state.pop('reset_run_picker', False):
     for key in ('recent_run', 'report_run', 'search_run'): st.session_state.pop(key, None)

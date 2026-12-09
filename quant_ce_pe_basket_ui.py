@@ -335,15 +335,8 @@ def _render_monitor_contents(root, confirmed, items, issue, *, refreshing):
     message = issue or watcher_issue or ('Live risk watcher running' if running else 'Live risk watcher stopped')
     blurb.html(f'<div class="basket-monitor-note" title="{escape(message, quote=True)}">{escape(message)}</div>')
     with control.container(horizontal=True, horizontal_alignment='right'):
-        check = st.button('Check now', key='basket_check', disabled=not active,
-                          help='Refresh prices and evaluate target, stop loss and square-off rules.')
-    if check:
-        try:
-            basket.evaluate_and_manage_baskets(root)
-        except (OSError, ValueError) as exc:
-            st.warning(str(exc))
-        else:
-            st.rerun()
+        st.button('Refresh snapshot', key='basket_check', disabled=not active,
+                  help='Read the latest state published by the risk worker.')
     with st.container(key='basket_monitor_cards'):
         for item in active:
             _render_basket(item, root, confirmed)

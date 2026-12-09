@@ -11,8 +11,9 @@ from zoneinfo import ZoneInfo
 import requests
 import streamlit as st
 
-from quant_dhan_auth import credentials, token_expiry
-from quant_dhan_http import public_ipv4, request
+from quant_dhan_auth import credentials
+from quant_dhan_http import public_ipv4
+from quant_worker_state import account_tag, is_fresh, read_worker_health
 from quant_workspace import watcher_enabled
 
 INDEX_KEYS = (('IDX_I', '13'), ('IDX_I', '51'), ('IDX_I', '25'))
@@ -94,25 +95,6 @@ def market_quotes(keys, *, fresh_only=False, refresh=False):
                                    ttl=3, fallback={}, refresh=refresh)
 
 
-@st.cache_data(ttl=3, show_spinner=False, max_entries=8)
-def _fund_status(account):
-    client, token = account
-    from quant_manual_options import _auth_rejected, _refresh_token
-    try:
-        response = request('GET', 'https://api.dhan.co/v2/fundlimit', timeout=3,
-                           headers={'client-id': client, 'access-token': token})
-        body = response.json()
-    except (ValueError, requests.RequestException):
-        return 'Unverified'
-    if _auth_rejected(response.status_code, body):
-        _refresh_token(client, token)
-        return 'Rejected'
-    if (response.status_code == 200 and isinstance(body, dict) and
-            ('availabelBalance' in body or 'availableBalance' in body)):
-        return 'Verified'
-    return 'Unverified'
-
-
 @st.cache_data(ttl=300, show_spinner=False)
 def _outbound_ipv4():
     return public_ipv4()
@@ -125,32 +107,30 @@ def status_pill(label, tone):
 @st.fragment(run_every='3s')
 def readiness(root):
     from quant_ce_pe_basket import basket_monitor_heartbeat, live_risk_issue
-    from quant_manual_options import watcher_issue
 
     account = credentials()
     offline = os.getenv('QUANT_UI_OFFLINE') == '1'
-    expiry = token_expiry(account[1])
-    if offline:
-        token = 'Offline'
-        ip = 'Offline'
-    else:
+    ip = 'Offline'
+    if not offline:
         reads = background_reads()
         ip = reads.poll(('public-ipv4',), _outbound_ipv4, ttl=300, fallback='Unavailable')
-        if not all(account):
-            token = 'Missing'
-        else:
-            token = reads.poll(('funds', account), lambda: _fund_status(account), ttl=3, fallback='Checking')
-        if expiry is not None and expiry <= time.time() and token != 'Verified':
-            token = 'Expired'
+    health = read_worker_health(root) or {}
+    broker = health.get('broker_readiness') or {}
+    verified = (isinstance(broker, dict) and broker.get('status') == 'ready'
+                and broker.get('account') == account_tag(account[0]) and all(account))
+    token = 'Offline' if offline else 'Verified' if verified else 'Unverified'
     heartbeat = basket_monitor_heartbeat(root)
-    watcher_error = watcher_issue(root, time.time())
-    risk_error = live_risk_issue(root, account[0]) if account[0] else watcher_error
+    risk_error = live_risk_issue(root, account[0])
     pulse = datetime.fromtimestamp(heartbeat, ZoneInfo('Asia/Kolkata')).strftime('%H:%M:%S IST') if heartbeat else 'Waiting'
-    connection = status_pill('CONNECTED', 'connected') if token == 'Verified' and not risk_error else status_pill('DEGRADED', 'degraded')
+    checked = health.get('last_reconciliation_at')
+    reconciled = (datetime.fromtimestamp(checked, ZoneInfo('Asia/Kolkata')).strftime('%H:%M:%S IST')
+                  if is_fresh(checked, checked, 0) else 'Waiting')
+    connection = status_pill('CONNECTED', 'connected') if verified and not risk_error and not offline else status_pill('DEGRADED', 'degraded')
     risk_note = f'<p>{escape(risk_error)}</p>' if risk_error else ''
     st.html(f'<section class="terminal-health"><header>Live readiness {connection}</header>'
             f'<dl><dt>Outbound IPv4</dt><dd>{escape(ip)}</dd><dt>Dhan token</dt><dd>{escape(token)}</dd>'
-            f'<dt>Watcher heartbeat</dt><dd>{escape(pulse)}</dd></dl>{risk_note}</section>')
+            f'<dt>Worker heartbeat</dt><dd>{escape(pulse)}</dd>'
+            f'<dt>Last reconciliation</dt><dd>{escape(reconciled)}</dd></dl>{risk_note}</section>')
 
 
 @st.fragment(run_every='3s')

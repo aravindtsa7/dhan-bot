@@ -147,15 +147,8 @@ def _manual_monitor(root, confirmed):
     if not positions:
         st.info('No open MCX positions.')
     if any(p['status'] != 'OPEN' for p in positions):
-        if st.button('Refresh LIVE order status', key='mcx_manual_sync'):
-            try:
-                manual.refresh_manual_orders(root, ledger=mcx.MCX_LEDGER)
-            except PublicationBusyError:
-                return
-            except (OSError, ValueError) as exc:
-                st.warning(str(exc))
-            else:
-                st.rerun()
+        st.button('Refresh worker snapshot', key='mcx_manual_sync',
+                  help='Read order status from the risk worker’s latest reconciliation.')
     for p in positions:
         key = mcx.SEGMENT, p['security_id']
         ltp = p['current_ltp']

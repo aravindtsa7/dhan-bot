@@ -1,10 +1,9 @@
 """Paired option entries, combined P&L and a server-side square-off monitor."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 import json
-import logging
 from pathlib import Path
 import re
 from threading import Event, Lock, Thread
@@ -16,6 +15,8 @@ import pandas as pd
 from quant_lake import rolling_moneyness
 import quant_manual_options as manual
 from quant_publication import _json as atomic_json, assert_publication_ready, publication_lock, recover_publication
+from quant_worker_state import (QUOTE_MAX_AGE, account_tag, is_fresh, read_worker_health, worker_health_issue,
+                                worker_lock, worker_marks)
 
 FILE = manual.EQUITY_LEDGER.baskets
 SIDES = ('PE', 'CE')
@@ -30,9 +31,6 @@ POLL_SECONDS = 1.0
 _registry_lock = Lock()
 _monitors = {}
 _marks = {}
-_monitor_errors = {}
-_monitor_heartbeat = {}
-_log = logging.getLogger(__name__)
 
 
 def _root(root, lake_root=manual.LAKE):
@@ -123,8 +121,10 @@ def load_baskets(root=None, *, quotes=None, ledger=manual.EQUITY_LEDGER):
     root = _root(root)
     baskets = _snapshot(root, ledger)
     if quotes is None:
-        acquired_at, prices = _marks.get((root, ledger), (0, {}))
-        if time.time() - acquired_at > 5:
+        now = time.time()
+        local = _marks.get((root, ledger))
+        acquired_at, prices = local if local is not None else worker_marks(root, ledger.baskets, now)
+        if not is_fresh(acquired_at, now, QUOTE_MAX_AGE):
             prices = {}
     else:
         acquired_at, prices = time.time(), quotes
@@ -590,38 +590,38 @@ def _shared_watch_quotes(root):
     return manual.fetch_market_ltps(keys, fresh_only=True) if fresh_only else manual.fetch_market_ltps(keys)
 
 
-def _monitor(root, stop, interval):
+def run_risk_cycle(root):
+    """Run the existing equity and MCX reconciliation paths once."""
     from quant_mcx_options import MCX_LEDGER, evaluate_and_manage_mcx_baskets, evaluate_and_manage_mcx_manual
 
-    while not stop.is_set():
-        started = time.monotonic()
-        quotes = None
-        errors = []
+    quotes = None
+    errors = []
+    try:
+        quotes = _shared_watch_quotes(root)
+    except Exception as exc:
+        errors.append(f'Shared option quote check failed ({type(exc).__name__}).')
+    checks = [('Equity baskets', evaluate_and_manage_baskets),
+              ('Equity manual options', manual.evaluate_and_manage_manual_positions)]
+    if (root / MCX_LEDGER.baskets).is_file():
+        checks.append(('MCX baskets', evaluate_and_manage_mcx_baskets))
+    if (root / MCX_LEDGER.positions).is_file():
+        checks.append(('MCX manual options', evaluate_and_manage_mcx_manual))
+    for name, evaluate in checks:
         try:
-            quotes = _shared_watch_quotes(root)
+            if quotes is None:
+                evaluate(root)
+            else:
+                evaluate(root, quotes=quotes)
         except Exception as exc:
-            errors.append(type(exc).__name__)
-        checks = [evaluate_and_manage_baskets, manual.evaluate_and_manage_manual_positions]
-        if (root / MCX_LEDGER.baskets).is_file():
-            checks.append(evaluate_and_manage_mcx_baskets)
-        if (root / MCX_LEDGER.positions).is_file():
-            checks.append(evaluate_and_manage_mcx_manual)
-        for evaluate in checks:
-            try:
-                if quotes is None:
-                    evaluate(root)
-                else:
-                    evaluate(root, quotes=quotes)
-            except Exception as exc:
-                errors.append(type(exc).__name__)
-        if errors:
-            if root not in _monitor_errors:
-                _log.warning('Auto-square-off watcher failed (%s)', ', '.join(errors))
-            _monitor_errors[root] = f"Auto-square-off check incomplete ({', '.join(errors)})."
-        else:
-            _monitor_errors.pop(root, None)
-        _monitor_heartbeat[root] = time.time()
-        stop.wait(max(0, interval - (time.monotonic() - started)))
+            errors.append(f'{name} reconciliation failed ({type(exc).__name__}).')
+    return errors
+
+
+def _embedded_monitor(ownership, root, stop, interval):
+    from quant_worker import run_owned_worker
+
+    with ownership:
+        run_owned_worker(root, stop, interval=interval, mode='embedded')
 
 
 def start_basket_monitor(root=None, *, interval=POLL_SECONDS):
@@ -633,10 +633,17 @@ def start_basket_monitor(root=None, *, interval=POLL_SECONDS):
         if running and running[0].is_alive():
             return running[0]
         stop = Event()
-        thread = Thread(target=_monitor, args=(root, stop, float(interval)),
-                        name='auto-square-off-monitor', daemon=True)
-        _monitors[root] = (thread, stop)
-        thread.start()
+        with ExitStack() as lock:
+            lock.enter_context(worker_lock(root))
+            ownership = lock.pop_all()
+            thread = Thread(target=_embedded_monitor, args=(ownership, root, stop, float(interval)),
+                            name='auto-square-off-monitor', daemon=True)
+            try:
+                thread.start()
+            except BaseException:
+                ownership.close()
+                raise
+            _monitors[root] = (thread, stop)
         return thread
 
 
@@ -654,49 +661,88 @@ def stop_basket_monitor(root=None, *, timeout=10):
             _monitors.pop(root, None)
             for book in [key for key in _marks if key[0] == root]:
                 _marks.pop(book, None)
-            _monitor_errors.pop(root, None)
-            _monitor_heartbeat.pop(root, None)
+            for book in [key for key in manual._watch_marks if key[0] == root]:
+                manual._watch_marks.pop(book, None)
     return not thread.is_alive()
 
 
 def basket_monitor_status(root=None):
     root = _root(root)
-    running = _monitors.get(root)
-    return bool(running and running[0].is_alive() and not running[1].is_set()), _monitor_errors.get(root)
+    health = read_worker_health(root)
+    return bool(health and health.get('state') == 'running'), worker_health_issue(root, health)
 
 
 def basket_monitor_heartbeat(root=None):
-    return _monitor_heartbeat.get(_root(root))
+    health = read_worker_health(_root(root))
+    heartbeat = health.get('heartbeat_at') if health else None
+    return heartbeat if is_fresh(heartbeat, heartbeat, 0) else None
+
+
+def worker_telemetry(root, client, now):
+    """Collect the marks and exposure issues observed by the execution process."""
+    from quant_mcx_options import MCX_LEDGER
+
+    root = _root(root)
+    errors, marks, manual_errors = [], {}, {}
+    required = missing = 0
+
+    def capture(book, observed, prices, required_keys, label):
+        nonlocal required, missing
+        fresh = is_fresh(observed, now, QUOTE_MAX_AGE)
+        required += len(required_keys)
+        gaps = sum(not fresh or manual._price(prices.get(key)) is None for key in required_keys)
+        missing += gaps
+        if gaps:
+            errors.append(f'{label} has missing or stale quotes.')
+        if fresh and prices:
+            marks[book] = {'observed_at': observed,
+                           'prices': [[segment, str(sid), normalized] for (segment, sid), price in prices.items()
+                                      if (normalized := manual._price(price)) is not None]}
+
+    try:
+        if client and (issue := manual._account_ledger_issue(root, client)):
+            errors.append(issue)
+        for ledger in (manual.EQUITY_LEDGER, MCX_LEDGER):
+            baskets = [item for item in _snapshot(root, ledger) if client and item.get('client_id') == client
+                       and item['status'] == 'ACTIVE']
+            basket_keys = {_key(leg) for item in baskets for leg in item['legs'].values()}
+            observed, prices = _marks.get((root, ledger), (0, {}))
+            capture(ledger.baskets, observed, prices, basket_keys, 'An active LIVE basket')
+            positions, _ = manual._snapshot(root, ledger, with_orders=False)
+            watched = [p for p in positions if client and p.get('client_id') == client and manual._is_watched(p)]
+            for position in positions:
+                if issue := manual._watch_errors.get((root, position['id'])):
+                    manual_errors[position['id']] = issue
+                    if client and position.get('client_id') == client and position['status'] in (
+                            'OPEN', 'ENTRY PENDING', 'EXIT PENDING'):
+                        errors.append(issue)
+            acquired, prices = manual._watch_marks.get((root, ledger), (None, {}))
+            observed = now - (time.monotonic() - acquired) if acquired is not None else 0
+            capture(ledger.positions, observed, prices, {_key(p) for p in watched}, 'A watched LIVE manual position')
+    except (OSError, ValueError, KeyError, TypeError):
+        errors.append('The LIVE ledger could not be verified.')
+    freshness = {'status': 'degraded' if missing else 'fresh' if required else 'idle',
+                 'required': required, 'missing': missing}
+    return {'active_errors': list(dict.fromkeys(errors)), 'marks': marks,
+            'manual_errors': manual_errors, 'quote_freshness': freshness}
 
 
 def live_risk_issue(root, client):
-    """Report active exposure problems without calling Dhan from the UI."""
-    from quant_mcx_options import MCX_LEDGER
-
+    """Use the independent worker's durable health for the terminal."""
     root = _root(root)
     now = time.time()
     if issue := manual.watcher_issue(root, now):
         return issue
-    try:
-        if issue := manual._account_ledger_issue(root, client):
-            return issue
-        for ledger in (manual.EQUITY_LEDGER, MCX_LEDGER):
-            for basket in _snapshot(root, ledger):
-                if basket.get('client_id') != client or basket['status'] != 'ACTIVE':
-                    continue
-                observed, marks = _marks.get((root, ledger), (0, {}))
-                if now - observed > 5 or any(price is None for price in _prices(basket, marks).values()):
-                    return 'An active LIVE basket has missing or stale quotes.'
-            for position in manual.load_manual_positions(root, ledger=ledger):
-                if position.get('client_id') != client or not manual._is_watched(position):
-                    continue
-                if issue := manual.manual_watch_error(position['id'], root):
-                    return issue
-                if position['current_ltp'] is None:
-                    return 'A watched LIVE manual position has missing or stale quotes.'
-    except (OSError, ValueError):
-        return 'The LIVE ledger could not be verified.'
-    return None
+    health = read_worker_health(root)
+    if health:
+        broker = health.get('broker_readiness', {})
+        if not isinstance(broker, dict) or broker.get('account') != account_tag(client):
+            return 'The risk worker is monitoring a different broker account.'
+        if broker.get('status') != 'ready':
+            return 'The risk worker could not verify Dhan access.'
+        return None
+    # In-process callers can still inspect freshly evaluated ledgers.
+    return next(iter(worker_telemetry(root, client, now)['active_errors']), None)
 
 
 _LEDGER_COLUMNS = ('Date', 'CE Strike', 'PE Strike', 'CE Entry', 'CE Exit', 'PE Entry', 'PE Exit',

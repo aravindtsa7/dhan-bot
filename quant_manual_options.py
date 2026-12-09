@@ -7,6 +7,7 @@ from functools import lru_cache
 from io import StringIO
 import json
 import math
+import os
 from pathlib import Path
 from threading import Lock
 import time
@@ -18,8 +19,10 @@ import requests
 from paper_feed import IST
 from quant_dhan_auth import AUTH_CODES, credentials as read_credentials, token_expiry
 from quant_dhan_http import request as dhan_request
-from quant_publication import (PublicationError, assert_publication_ready, publication_lock,
+from quant_publication import (PublicationError, _json, assert_publication_ready, publication_lock,
                                publish_files, recover_publication, serialized_file_lock)
+from quant_worker_state import (WATCHER_MAX_AGE, account_tag, is_fresh, read_worker_health,
+                                worker_marks)
 
 LAKE = Path(__file__).resolve().parent / 'data_lake'
 PAPER_ROOT = LAKE / 'paper_trades'
@@ -58,7 +61,6 @@ AUTO_RETRY_SECONDS = 5
 MAX_AUTO_ATTEMPTS = 3
 EXIT_PENDING_TIMEOUT = 30
 EXIT_RECONCILIATION_TIMEOUT = 60
-WATCHER_MAX_AGE = 20
 OPEN_EXIT_STATUSES = {'PENDING', 'PART_TRADED', 'PARTIALLY_FILLED'}
 RECONCILIATION_REQUIRED = 'RECONCILIATION_REQUIRED'
 PARTIAL_EXTERNAL_EXIT = 'PARTIAL_EXTERNAL_EXIT'
@@ -250,11 +252,27 @@ def fetch_market_ltps(instruments, *, fresh_only=False):
 
     def request(access_token, batch):
         global _last_quote
+        path = '/marketfeed/quote' if fresh_only else '/marketfeed/ltp'
         with _quote_lock:
-            time.sleep(max(0, 1.05 - (time.monotonic() - _last_quote)))
-            _last_quote = time.monotonic()
-            path = '/marketfeed/quote' if fresh_only else '/marketfeed/ltp'
-            return _request('POST', path, client, access_token, batch)
+            if os.getenv('QUANT_UI_OFFLINE') == '1':
+                time.sleep(max(0, 1.05 - (time.monotonic() - _last_quote)))
+                _last_quote = time.monotonic()
+                return _request('POST', path, client, access_token, batch)
+            from quant_workspace import trading_root
+
+            # Both processes use Dhan's same account-level quote rate limit.
+            stamp = trading_root() / '.publication' / 'quote-request.json'
+            with serialized_file_lock(stamp.with_suffix('.lock')):
+                try:
+                    previous = float(json.loads(stamp.read_text(encoding='utf-8')))
+                except FileNotFoundError:
+                    previous = 0
+                except (TypeError, ValueError):
+                    previous = time.time()
+                elapsed = max(0, time.time() - previous)
+                time.sleep(max(0, 1.05 - elapsed))
+                _json(stamp, time.time())
+                return _request('POST', path, client, access_token, batch)
 
     prices = {}
     for batch in _quote_batches(payload):
@@ -375,9 +393,13 @@ def _snapshot(root, ledger, *, with_orders=True):
 def load_manual_positions(root=PAPER_ROOT, *, quotes=None, ledger=EQUITY_LEDGER):
     root = Path(root).resolve()
     positions, _ = _snapshot(root, ledger, with_orders=False)
-    acquired, marks = _watch_marks.get((root, ledger), (0, {}))
     if quotes is None:
-        quotes = marks if time.monotonic() - acquired <= AUTO_RETRY_SECONDS else {}
+        local = _watch_marks.get((root, ledger))
+        if local is None:
+            _, quotes = worker_marks(root, ledger.positions, time.time())
+        else:
+            acquired, marks = local
+            quotes = marks if time.monotonic() - acquired <= AUTO_RETRY_SECONDS else {}
     return [_mark(position, quotes) for position in positions]
 
 
@@ -490,6 +512,11 @@ def require_live_entry(root, credentials, contracts, eod_exit_time=None):
     issue = live_entry_issue(root, segments, eod_exit_time) or _account_ledger_issue(root, credentials[0])
     if issue:
         raise ValueError(issue)
+    health = read_worker_health(root)
+    if health and health.get('state') == 'running':
+        broker = health.get('broker_readiness')
+        if not isinstance(broker, dict) or broker.get('account') != account_tag(credentials[0]):
+            raise ValueError('The risk worker is monitoring a different broker account.')
     if any(str(order.get('orderStatus', '')).upper() not in TERMINAL for order in _broker_order_book(credentials)):
         raise ValueError('The Dhan account has an unresolved broker order.')
     quotes = _fresh_entry_quotes(keys)
@@ -1239,7 +1266,15 @@ def manual_watch_instruments(root=PAPER_ROOT, *, ledger=EQUITY_LEDGER):
 
 
 def manual_watch_error(position_id, root=PAPER_ROOT):
-    return _watch_errors.get((Path(root).resolve(), position_id))
+    root = Path(root).resolve()
+    if issue := _watch_errors.get((root, position_id)):
+        return issue
+    health = read_worker_health(root)
+    if health and health.get('state') == 'running' and is_fresh(health.get('heartbeat_at'), time.time(), WATCHER_MAX_AGE):
+        errors = health.get('manual_errors')
+        if isinstance(errors, dict):
+            return errors.get(position_id)
+    return None
 
 
 def _auto_attempts(position):

@@ -403,6 +403,11 @@ class BasketTests(unittest.TestCase):
         opened, = basket.load_baskets(self.root)
         self.assertEqual(opened['status'], 'ACTIVE')
         prices.update(TARGET)
+        with patch.object(basket, 'evaluate_and_manage_baskets', side_effect=AssertionError('UI evaluated risk')):
+            app.button(key='basket_check').click().run()
+        self.assertFalse(app.exception)
+        self.assertEqual(basket.load_baskets(self.root)[0]['status'], 'ACTIVE')
+        basket.run_risk_cycle(self.root)
         app.button(key='basket_check').click().run()
         self.assertFalse(app.exception)
         self.assertEqual(basket.load_baskets(self.root)[0]['exit_reason'], 'TARGET_PROFIT_HIT')
