@@ -17,6 +17,13 @@ selection and tuning live directly on Backtests. The ticker shows Dhan index
 quotes when available. The sidebar reads the worker's heartbeat, last successful
 reconciliation, and broker readiness from its durable health snapshot.
 
+Set `DHAN_UI_USERNAME` and `DHAN_UI_PASSWORD` in the root `.env` using the
+placeholders in [.env.example](.env.example). Sign-in is enabled when credentials
+are configured. Process environment values take precedence over `.env`.
+Set `DHAN_UI_AUTH_REQUIRED=1` to keep the terminal locked if either credential
+is missing. `DHAN_UI_AUTH_ENABLED=0` disables sign-in for local development when
+sign-in is optional. Use **Logout** in the sidebar to clear the terminal session.
+
 ## EC2 Ubuntu service
 
 Install the checkout at `/opt/dhan-bot`. Create a non-root `dhan` user and group
@@ -24,7 +31,9 @@ with no interactive login. As that user, create `.venv` with Python 3.12 and
 install `requirements.txt`. Give `dhan` write access to the checkout's
 `data_lake` and `data` directories. Keep the root `.env` owned by `dhan` with mode
 `0600`. Token refresh also needs write access to the checkout directory so it can
-replace `.env` atomically.
+replace `.env` atomically. Configure the UI credentials before starting the
+services. The UI unit requires sign-in, including when the credentials are
+missing, and the worker runs independently of UI sign-in.
 
 ```bash
 sudo install -m 0644 deploy/systemd/dhan-bot-worker.service deploy/systemd/dhan-bot-ui.service /etc/systemd/system/

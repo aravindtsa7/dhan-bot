@@ -13,6 +13,7 @@ StateDirectoryMode=0700
 Environment=QUANT_TRADING_ROOT=/var/lib/dhan-bot
 Environment=DHAN_BOT_EMBEDDED_WATCHER=0
 Environment=DHAN_IPV4_ONLY=1
+Environment=DHAN_UI_AUTH_REQUIRED=1
 ExecStart=/opt/dhan-bot/.venv/bin/python -m quant_service --server.address 127.0.0.1 --server.port 8501 --server.headless true
 Restart=on-failure
 RestartSec=5

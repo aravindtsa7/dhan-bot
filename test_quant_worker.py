@@ -126,7 +126,9 @@ raise SystemExit(quant_worker.main())
 '''
     stop_file = tmp_path / 'stop'
     process = subprocess.Popen([sys.executable, '-c', command, str(stop_file), '--root', str(tmp_path),
-                                '--interval', '0.1'], cwd=REPO, env={**os.environ, 'QUANT_UI_OFFLINE': '1'})
+                                '--interval', '0.1'], cwd=REPO,
+                               env=dict(os.environ, QUANT_UI_OFFLINE='1', DHAN_UI_AUTH_REQUIRED='1',
+                                        DHAN_UI_USERNAME='', DHAN_UI_PASSWORD=''))
     try:
         deadline = time.monotonic() + 12
         while True:

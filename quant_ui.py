@@ -5,10 +5,13 @@ import json
 from pathlib import Path
 import streamlit as st
 
-from quant_lake import ROOT
-from quant_workspace import IST, PAGES, lake_revision, trading_root, watcher_enabled
+from quant_auth import render_logout, require_authentication
 
 st.set_page_config(page_title='Indian Market Research Lake', page_icon='📊', layout='wide', initial_sidebar_state='auto')
+authentication_active = require_authentication()
+
+from quant_lake import ROOT
+from quant_workspace import IST, PAGES, lake_revision, trading_root, watcher_enabled
 
 
 @st.cache_resource(show_spinner=False)
@@ -475,6 +478,8 @@ with st.sidebar:
              'Live Paper Trading': '◉', 'CE-PE Basket': '◈', 'MCX Options': '▦'}
     st.radio('Navigation', PAGES, key='page', format_func=lambda v: f'{icons[v]}   {v}', label_visibility='collapsed')
     readiness(str(TRADING_ROOT))
+    if authentication_active:
+        render_logout()
 
 page = st.session_state.page
 search = ''
